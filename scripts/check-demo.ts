@@ -234,6 +234,11 @@ try {
   await key("c", 67, { modifiers: 4, commands: ["copy"] }); await sleep(100);
   await click(page, 640, 60); await sleep(100);
   check(picked.length > 10 && "springs, glides and fades with no animation state".includes(picked) && (await js<string>("self.copied")) === picked && !(await js<boolean>("app.ui.hasSelection")), `dragging across text selects it ("${picked}"), copying copies it, and a click on nothing lets it go`);
+  // A switch's label is text like any other, beside the switch and not part of it.
+  const [lx, ly, lw] = await js<number[]>(`(() => { const r = [...document.querySelectorAll("span")].find((e) => e.textContent === "Slow motion").getBoundingClientRect(); return [r.x, r.y + r.height / 2, r.width]; })()`), sw0 = (await state()).switches;
+  await mouseSweep([lx! + 1, ly!], [lx! + lw!, ly!]); await sleep(150); await shot("8-label-selected");
+  const named = await js<string>("app.ui.selectedText()"); await click(page, lx! + 10, ly!); await sleep(150);
+  check(named.length > 5 && "Slow motion".startsWith(named) && same((await state()).switches, sw0), `a drag along a switch's label selects it ("${named}"), and neither that nor a click on it flips the switch`);
   const focus = (): Promise<string> => js(`(() => { const a = document.activeElement; return [a.dataset.k, a.role, a.ariaChecked, a.textContent].join("|"); })()`);
   const tree = async (): Promise<string[]> => (await page.send<{ nodes: { role?: { value: string }; name?: { value: string } }[] }>("Accessibility.getFullAXTree")).nodes.map((n) => `${n.role?.value} ${n.name?.value}`);
   for (let i = 0; i < 5; i++) await key("Tab", 9);
@@ -304,8 +309,8 @@ try {
   check(same(midSweep.switches, [0, 0, 0]) && same((await state()).switches, [0, 0, 0]), "touch: resting on a switch, then sweeping down, sets all three");
   const [ax, ay] = await middle(ID.toggle), by = (await middle(ID.toggle + 2))[1];
   await touch("touchStart", ax, ay);
-  for (let i = 1; i <= 5; i++) { await touch("touchMove", ax + i * 6, ay); await sleep(16); }
-  for (let i = 1; i <= 8; i++) { await touch("touchMove", ax + 30, ay + ((by - ay) * i) / 8); await sleep(16); }
+  for (let i = 1; i <= 5; i++) { await touch("touchMove", ax + i * 3, ay); await sleep(16); }
+  for (let i = 1; i <= 8; i++) { await touch("touchMove", ax + 15, ay + ((by - ay) * i) / 8); await sleep(16); }
   await touch("touchEnd", 0, 0); await settle();
   check(same((await state()).switches, [1, 1, 1]), "touch: sliding a switch sideways and on down the others sets all three, with no wait");
   await swipe(await middle(ID.day + 6), await middle(ID.day + 3));

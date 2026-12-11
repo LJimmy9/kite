@@ -48,7 +48,7 @@ const S = styles({
   line: { gap: 10, align: CENTER }, stack: { w: GROW, gap: 2 }, list: { w: GROW, gap: 4, align: STRETCH }, rows: { w: GROW, gap: 12 }, fill: { w: GROW, h: GROW }, center: { w: GROW, justify: CENTER },
   h1: { font: 2, heading: 1 }, h2: { font: 3, heading: 2 }, small: { font: 1, color: DIM }, big: { font: 4 }, body: { color: DIM },
   setting: { w: GROW, h: 44, gap: 12, align: CENTER, justify: BETWEEN },
-  track: { w: 48, h: 28, padX: 3, radius: 14, align: CENTER },
+  track: { w: 48, h: 28, padX: 3, radius: 14, align: CENTER }, flip: { h: 44, align: CENTER, radius: 22 }, check: { w: 32, h: 40, align: CENTER, justify: CENTER, radius: 8 },   // what is pressed is larger than what shows, for a finger
   thumb: { radius: 11, bg: WHITE, shadow: 6 },
   days: { w: GROW, gap: 6 }, daysSlim: { w: GROW, gap: 4 }, day: { w: GROW, h: 40, radius: 10, align: CENTER, justify: CENTER, border: LINE, borderWidth: 1, hoverBorder: DIM },
   button: { h: 40, padX: 16, radius: 12, bg: LINE, hoverBg: LIFT, activeBg: 0x424e6bff },
@@ -59,7 +59,7 @@ const S = styles({
   option: { w: GROW, h: 40, padX: 12, align: CENTER, justify: BETWEEN, radius: 8, hoverBg: LIFT, activeBg: 0x424e6bff }, tick: { color: BLUE, font: 3, select: false },
   slide: { w: GROW, h: 40 }, rail: { radius: 3, bg: LINE }, railOn: { radius: 3, bg: BLUE },
   radio: { h: 40, gap: 8, align: CENTER }, ring: { w: 20, h: 20, radius: 10, border: DIM, borderWidth: 2, align: CENTER, justify: CENTER }, dot: { radius: 5, bg: BLUE },
-  checkRow: { w: GROW, h: 40, gap: 10, align: CENTER }, box: { w: 20, h: 20, radius: 6, border: DIM, borderWidth: 1, align: CENTER, justify: CENTER }, boxTick: { font: 1, color: WHITE, select: false },
+  checkRow: { w: GROW, h: 40, align: CENTER }, box: { w: 20, h: 20, radius: 6, border: DIM, borderWidth: 1, align: CENTER, justify: CENTER }, boxTick: { font: 1, color: WHITE, select: false },
   handle: { w: 40, h: GROW, gap: 3, align: CENTER, justify: CENTER },
   song: { ...song, hoverBg: 0x1e2433ff }, songHeld: { ...song, bg: 0x232a3bff, border: BLUE, borderWidth: 1, shadow: 24 },
   segs: { h: 46, pad: 3, radius: 13, bg: INSET }, seg: { w: GROW, h: GROW, align: CENTER, justify: CENTER },
@@ -145,13 +145,13 @@ function drawToasts(ui, wide) {
 // one on a tap, and sets every one a press sweeps across ──────────────────────────────────────────────────────────
 function toggle(ui, n, label) {
   const id = ID.toggle + n, was = sw[n] > 0;
-  ui.row(S.setting, id);                                 // the whole row is the switch: easy to hit, easy to sweep
+  ui.row(S.setting); ui.text(label);                     // the label is text, to read and select: only the track is the switch,
+  ui.row(S.flip, id); ui.label(label);                   // which a screen reader is told the name of
   const on = ui.toggle(id, was), squash = ui.spring(K.squash + n, ui.pressedId === id ? 6 : 0, 140);   // wider while held
   if (on !== was) { sw[n] = +on; if (n < 3) toast(label, +on); }   // the renderer switch says what happened once it has
-  ui.text(label);
   ui.row(S.track); ui.color(ui.hoveredId === id ? LIFT : LINE, GREEN, ui.spring(K.track + n, on ? 255 : 0, 200));
   ui.bar(22 + squash, 22, S.thumb); ui.shift(ui.spring(K.thumb + n, on ? 20 : 0, 320, 0.45) - (on ? squash : 0), 0);
-  ui.end();
+  ui.end(); ui.end();
   ui.end();
 }
 function controls(ui) {
@@ -223,11 +223,11 @@ function form(ui, shown) {
   }
   ui.end();
 
-  ui.row(S.checkRow, ID.terms); ui.shift(agreed ? 0 : shake, 0);
-  agreed = ui.toggle(ID.terms, agreed);
+  ui.row(S.checkRow); ui.shift(agreed ? 0 : shake, 0);
+  ui.row(S.check, ID.terms); ui.shift(-6, 0); ui.label(L.terms); agreed = ui.toggle(ID.terms, agreed);   // the box (and 6 px around it) is the checkbox, its label is text
   const ticked = ui.spring(K.terms, agreed ? 255 : 0, 160);
   ui.row(S.box); ui.color(INSET, BLUE, ticked); ui.text(L.check, S.boxTick); ui.alpha(ticked); ui.end();
-  ui.text(L.terms);
+  ui.end(); ui.text(L.terms);
   ui.end();
   ui.end();
 

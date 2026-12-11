@@ -249,7 +249,8 @@ of each.
 **Selecting text.** Text on the canvas is selected as text on a page is: a drag across it (over several texts, in
 reading order), a double click for a word, a triple click for the whole text, Shift to extend, Ctrl/Cmd+A for
 everything, Ctrl/Cmd+C to copy. Under a finger, rest on a word first; a swipe still scrolls. Text inside a row
-that takes clicks selects by a drag and clicks by a click; inside something draggable, it drags. A style with
+that takes clicks selects by a drag and clicks by a click; inside something draggable or a `toggle()`, it drags or
+flips with it, so a label that should be selected goes beside its switch (which `ui.label()` names), not in it. A style with
 `select: false` keeps its text out (an icon, a decoration), and a `button()`'s label is never selected.
 `ui.selectedText()` is the string a Copy button of your own passes on (a finger has no Ctrl+C: the demo draws one
 while `ui.hasSelection`), `ui.selectAll()` and `ui.deselect()` do what they say, and the `selection` option is the
