@@ -271,30 +271,41 @@ text that can be selected (for as long as a drag selects, too) and over a text f
 elsewhere and over a `DISABLED` button. `ui.cursor` is that, as CSS, for a canvas you drive yourself; set it in
 draw to say otherwise for the frame: `if (ui.hoveredId === id) ui.cursor = "ew-resize"`.
 
-**Finding text.** A browser's find bar searches the page, and a canvas has no text in the page for it to show a
-place in or scroll to. So mount() takes Ctrl/Cmd+F and opens a find bar of its own: what is typed is looked for in
-the text that can be selected and in buttons' labels, in either case, and across texts that read as one line; the
-place becomes the selection and whatever scrolls itself around it brings it to the middle. Enter goes to the next
-place and Shift+Enter back, round the ends; Escape shuts the bar and leaves the place selected. The keys are
-mount()'s every time, wherever on the page the keyboard is, so that the browser's own bar never opens:
-Ctrl/Cmd+F pressed again in the bar selects what was typed, and the browser's keys for the next place and the
-one before (Ctrl/Cmd+G and F3, with Shift) do that here. Where that is not wanted (a page with text of its own
-around the canvas, which only the browser's bar can search, or a search field of yours on those keys), mount()'s
-`find: false` leaves them alone, as the demo does with `?nofind` in its address. `ui.find(text, step)` is what
+**Finding text.** A browser's own find searches the text of the page, so mount() keeps the canvas's text in the
+page too: the mirror below holds every text that was drawn, as transparent text of the same font lying where
+its glyphs are, and for every container that scrolls itself an element that scrolls as it does. The browser's
+find (Ctrl/Cmd+F on a desktop, "Find in page" in a phone's menu) then counts, highlights and steps through
+what the canvas shows, and when it scrolls a match into view the canvas scrolls there. Out of its reach: the
+label of a `button()`, a match that runs from one text into the next (a word and the differently styled one
+after it), and rows a list has not drawn. A container more than eight million pixels long, which is more than
+browsers lay out, has no such element: what is drawn of it is found where it is.
+
+On a keyboard mount() opens a find bar of its own instead, which has none of those limits: Ctrl/Cmd+F opens it,
+and what is typed is looked for in the text that can be selected and in buttons' labels, in either case, and
+across texts that read as one line; the place becomes the selection and whatever scrolls itself around it
+brings it to the middle. Enter goes to the next place and Shift+Enter back, round the ends; Escape shuts the bar
+and leaves the place selected. The keys are mount()'s every time, wherever on the page the keyboard is, so that
+the browser's bar never opens over it: Ctrl/Cmd+F pressed again in the bar selects what was typed, and the
+browser's keys for the next place and the one before (Ctrl/Cmd+G and F3, with Shift) do that here. mount()'s
+`find: false` leaves those keys to the browser's find, as the demo does with `?nofind` in its address: for a
+page with text of its own around the canvas, or a search field of yours on them. `ui.find(text, step)` is what
 the bar calls, for a bar of your own. It reads what the last frame drew: in a list that draws only the rows in
 view, those rows (the place is kept when the list scrolls to it, and the count is of what is drawn), so a search
-through all the data is yours. Not there: a phone has no key for it, and its browser's "Find in page" sees only
-the mirror below.
+through all the data is yours.
 
 **Keyboard and screen readers.** A canvas has neither, so mount() keeps a mirror of each frame in the page, right
-after the canvas: an invisible `<button>` over every node that can be pressed and a `<span>` over every text
-outside one, in draw order, brought up to date a tenth of a second after the frames. Tab and Shift+Tab walk the
-controls with a ring drawn around the one they are on, Enter and Space press it, and a screen reader reads the
-page and presses what it reads. A `toggle()` is a `role="switch"` with its state, SELECTED is `aria-current`,
-DISABLED is `disabled`, and what a scrim covers is `inert`. What a `scrollSlot()` container has scrolled out of
-sight stays in the mirror: Tab goes on to it and the container scrolls until it shows. Page Up, Page Down, Home
-and End scroll what the wheel would: under the pointer or, with the keyboard on a node and the pointer away, in
-the middle of the canvas (return true from `onKeyDown` to keep a key). What is left to you:
+after the canvas: an invisible `<button>` over every node that can be pressed and a `<span>` over every text (the
+text inside a control, which names it, is there for the browser's find and hidden from a screen reader), in draw
+order, brought up to date a tenth of a second after the frames, and after a scroll once it has come to rest. Tab
+and Shift+Tab walk the controls with a ring drawn around the one they are on, Enter and Space press it, and a
+screen reader reads the page and presses what it reads. A `toggle()` is a `role="switch"` with its state,
+SELECTED is `aria-current`, DISABLED is `disabled`, and what a scrim covers is `inert`. What a `scrollSlot()`
+container has scrolled out of sight stays in the mirror, inside an element that scrolls as the container does:
+Tab goes on to it and the container scrolls until it shows, and whatever the browser scrolls into view there
+(what a screen reader reads next, a match of its find, a pinned field being typed into) the canvas scrolls to.
+Page Up, Page Down, Home and End scroll what the wheel would: under the pointer or, with the keyboard on a node
+and the pointer away, in the middle of the canvas; an arrow key scrolls what the keyboard is in, as on a page
+(return true from `onKeyDown` to keep a key from both). What is left to you:
 - **Names.** A control is named by the text inside it. `ui.label(bytes)` right after it names one whose text
   doesn't (an icon, a slider, a chart bar, a "M" that means Monday). An empty label keeps a node out of the
   mirror, and the text inside it is read as text: a scrim, a sheet that can be dragged.

@@ -642,7 +642,7 @@ if (typeof document !== "undefined") {
   };
   const tend = (el: HTMLInputElement, id: number): void => {
     if ((focus === id) !== (document.activeElement === el)) focus === id ? el.focus() : el.blur();
-    el.style.pointerEvents = focus === id ? "" : "none";
+    el.style.pointerEvents = focus === id ? "auto" : "none";
   };
   const name = field(ID.name, rename, { placeholder: "Your name", ariaLabel: "Name", maxLength: 24, autocomplete: "name", enterKeyHint: "done" });
   // What is searched for is no word of a language: the phone's keyboard neither corrects it nor begins it with a capital.

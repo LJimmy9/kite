@@ -53,7 +53,8 @@ interface MountHooks {
    */
   readonly onPointer?: (e: PointerEvent, ui: Ui) => boolean;
   /**
-   * Keys pressed outside text inputs; return true to redraw (and to keep Page Up/Down, Home and End from scrolling).
+   * Keys pressed outside text inputs; return true when the key was yours: the frame is drawn again, and neither
+   * mount() (Page Up/Down, Home and End scroll) nor the browser (an arrow scrolls what the focus is in) does more.
    * Keys typed into an `<input>`, `<textarea>`, `<select>` or contenteditable element never arrive here; listen on
    * `window` yourself for shortcuts that must work there.
    */
@@ -65,9 +66,10 @@ interface MountHooks {
    */
   readonly menu?: readonly string[];
   /**
-   * `false` leaves Ctrl/Cmd+F, Ctrl/Cmd+G and F3 to the browser, whose find bar searches the text of the page around
-   * the canvas, and to you (a search field of your own). Otherwise mount() takes them, wherever on the page the
-   * keyboard is, for a find bar that searches what the canvas shows with `ui.find()`.
+   * `false` leaves Ctrl/Cmd+F, Ctrl/Cmd+G and F3 to the browser, whose own find searches the page around the canvas
+   * and, in the mirror, the text the canvas drew, and to you (a search field of your own). Otherwise mount() takes
+   * them, wherever on the page the keyboard is, for a find bar that searches what the canvas shows with
+   * `ui.find()`: buttons' labels and matches across texts too, which the browser's cannot find.
    */
   readonly find?: boolean;
   /** `"webgl2"` draws with WebGL2 even where the browser has WebGPU (to see or test the fallback). Left out, WebGPU is used wherever there is one. */
@@ -85,7 +87,8 @@ export interface MountedApp {
    * Keeps a DOM element (a native `<input>`, say) over interactive node `id`: after every frame it is moved and
    * sized to the node's visible box, and hidden while the node isn't drawn. Give the element `position: absolute`.
    * It becomes the node's place in the Tab order and for a screen reader, so name it (a `<label>`, `aria-label`),
-   * and is moved into the mirror, the element mount() puts after the canvas.
+   * and is moved into the mirror, the element mount() puts after the canvas. The mirror lets presses through to
+   * the canvas, so the element is given `pointer-events: auto` to take its own; `none` leaves them to the node.
    */
   pin(el: HTMLElement, id: number): void;
 }
@@ -200,55 +203,116 @@ export async function createRenderer(canvas: HTMLCanvasElement, ui: Ui, api?: Re
 
 /**
  * Draws a Ui on `canvas` and gives it the browser's input: the pointer, fingers, the wheel and keys, text selection
- * with its menu, a find bar on Ctrl/Cmd+F, and the mirror that the Tab key and screen readers use. It draws when
- * something changed and not otherwise, with WebGPU, or with WebGL2 where the browser has none (it throws where it
- * has neither), and resolves once the first frame is drawn.
+ * with its menu, a find bar on Ctrl/Cmd+F, and the mirror that the Tab key, screen readers and the browser's own
+ * find (a phone's "Find in page") use. It draws when something changed and not otherwise, with WebGPU, or with
+ * WebGL2 where the browser has none (it throws where it has neither), and resolves once the first frame is drawn.
  */
 export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Promise<MountedApp> {
   const ui = "ui" in opts ? opts.ui : new Ui(opts);
   let ren = await createRenderer(canvas, ui, opts.api);
   const { draw, onFrame, onWheel, onKeyDown, onPointer } = opts, P = performance, inn = ui[UI_INTERNAL];
-  // The mirror: what the Tab key and a screen reader get of a canvas. Over each node that can be pressed lies an
-  // invisible <button> (or the element pinned to it), over each text outside one a <span>, in draw order, brought up
-  // to date a moment after the frames. Focus on a button is the Ui's, which draws the ring; a click on one (Enter,
-  // Space, a screen reader's) clicks the node. Each has a record: its element, key (the id; texts count down from
-  // -1), box, whether it is the mirror's own, and the name hash, state and pass it was last given.
-  type Rec = { e: HTMLElement; i: number; b: Float32Array; m: number; h: number; s: number; t: number };
+  // The mirror: what the Tab key, a screen reader and the browser's own find get of a canvas. Over each node that
+  // can be pressed lies an invisible <button> (or the element pinned to it) and over each text a <span> of the
+  // same text in the same font, its ink transparent, in draw order, brought up to date a moment after the frames.
+  // Focus on a button is the Ui's, which draws the ring; a click on one (Enter, Space, a screen reader's) clicks
+  // the node. Each has a record: its element, key (the id; texts count down from -1), box, whether it is the
+  // mirror's own, the name hash, state and pass it was last given, and the scroll container it is in.
+  type Rec = { e: HTMLElement; i: number; b: Float32Array; m: number; h: number; s: number; t: number; p: number };
   const pins: Rec[] = [], recs = new Map<number, Rec>(), box = new Float32Array(4), root = document.createElement("div");
-  // What ui.say() is given goes into `live`, which a screen reader reads out whenever its text changes. None of the
-  // mirror is the browser's to select (Safari goes by the prefixed property): a long press would pick its text up.
-  const unseen = "position:absolute;margin:0;padding:0;border:0;opacity:0;overflow:hidden;user-select:none;-webkit-user-select:none;pointer-events:none", live = root.appendChild(document.createElement("div"));
-  let vw = 1, vh = 1, dpr = 1, dirty = 1, raf = 0, dead = 0, cur = "", wake = 0, due = 0, pass = 0, texts = 0, prev: HTMLElement | null = null;
-  const rec = (i: number, e: HTMLElement, m: number): Rec => {
-    const r = { e, i, b: new Float32Array(4).fill(-1), m, h: -1, s: -1, t: 0 };
-    if (m) { e.style.cssText = unseen; e.dataset.k = "" + i; }
-    recs.get(i)?.e.remove(); recs.set(i, r);
+  // What ui.say() is given goes into `live`, which a screen reader reads out whenever its text changes. No press
+  // reaches the mirror, so no finger or mouse selects in it; its texts can be selected all the same, because
+  // Safari's find only steps through text that can (it goes by the prefixed property), and its buttons cannot.
+  const base = "position:absolute;margin:0;padding:0;border:0;pointer-events:none", unseen = base + ";opacity:0;overflow:hidden;user-select:none;-webkit-user-select:none", live = root.appendChild(document.createElement("div"));
+  const glass = base + ";color:transparent;white-space:pre;letter-spacing:0;word-spacing:0;text-transform:none;text-indent:0;transform-origin:0 0;user-select:text;-webkit-user-select:text";
+  let vw = 1, vh = 1, dpr = 1, dirty = 1, raf = 0, dead = 0, cur = "", wake = 0, due = 0, pass = 0, texts = 0, moved = 0, asked = 0;
+  const rec = (i: number, e: HTMLElement, css: string, m = 1): Rec => {
+    const r = { e, i, b: new Float32Array(4).fill(-1), m, h: -1, s: -1, t: 0, p: -1 };
+    if (m) e.style.cssText = css;
+    if (m < 2) { if (m) e.dataset.k = "" + i; recs.get(i)?.e.remove(); recs.set(i, r); }
     return r;
   };
-  const put = (r: Rec, on: boolean) => {
-    const { e, b } = r, s = e.style;
+  // Moves an element to `box`: where it is and how large, or for a text where it starts and its font (`f`), with its
+  // line as tall as the canvas has it. The text is set as large as the atlas has its glyphs, in device pixels, and
+  // scaled down, since a system font spaces its letters by their size: so it is as wide as what the canvas drew.
+  // The DOM is touched only when one of those changed.
+  const put = (r: Rec, on: boolean, f = -1) => {
+    const { e, b } = r, s = e.style, p = inn.a.fs[f], d = inn.a.d;
     if (e.hidden === on) e.hidden = !on;
     if (on && (box[0] !== b[0] || box[1] !== b[1] || box[2] !== b[2] || box[3] !== b[3])) {
-      b.set(box); s.left = box[0] + "px"; s.top = box[1] + "px"; s.width = box[2] + "px"; s.height = box[3] + "px";
+      s.left = box[0] + "px"; s.top = box[1] + "px";
+      if (!p) { s.width = box[2] + "px"; s.height = box[3] + "px"; }
+      else if (box[2] !== b[2] || box[3] !== b[3]) { s.font = `${p.style ?? "normal"} ${p.weight ?? 400} ${p.size * d}px/${box[3]! * d}px ${p.family}`; s.transform = `scale(${1 / d})`; }
+      b.set(box);
     }
   };
+  // A container that scrolls itself has an element in the mirror that scrolls as it does, with what is in it at its
+  // place in there, and something at the far end to scroll that far. So what a browser scrolls into view (a match
+  // of its find, what a screen reader reads next, a pinned field typed into) scrolls the canvas: the element's
+  // offset becomes the slot's. It is one a user could scroll, without a scrollbar and out of the pointer's reach:
+  // Chrome's find scrolls no other kind. A container longer than a browser lays out (rows by the hundred thousand)
+  // has none: what is drawn of it lies in the one around it (`into`), where the canvas has it. The element is given
+  // the slot's offset with each pass of the mirror (`now`), not with each frame, which would have the browser
+  // paint the mirror that often: between two passes only what is pinned in it moves. `org` is what to add to a
+  // place on the canvas for its place in container j, `off` the offset last given to the element (-1: none yet,
+  // or lost on the way to another parent), `up` the container whose element this one's is in, and `was` the slot's
+  // offset a frame ago: `moved` says that one of them scrolled in this frame.
+  const lays: Rec[] = [], ends: Rec[] = [], tail: (HTMLElement | null)[] = [], org = new Float64Array(32), off = new Float64Array(16), was = new Float64Array(16), up = new Int8Array(16), into = new Int8Array(16), down = new Uint8Array(16);
+  const nest = (now = 0) => {
+    moved = 0;
+    for (let j = 0; j < inn.sc; j++) {
+      const q = inn.sl(j), B = inn.B, x = B[0]!, y = B[1]!, w = B[2]!, h = B[3]!, d = down[j] = B[4]!, far = B[5]!, at = inn.ss[j]![0]!, o = up[j] = q < 0 ? -1 : into[q]!;
+      into[j] = far > 8e6 ? o : j;
+      if (was[j] !== at) { was[j] = at; moved = 1; }
+      if (q < -1 || far > 8e6) continue;
+      if (!lays[j]) {
+        // A scroll that is not the one given last is the browser's. Less than a pixel off is the same one, put on
+        // the screen's pixels.
+        const e = document.createElement("div"), went = () => {
+          const d = down[j]!, to = d ? e.scrollTop : e.scrollLeft;
+          if (d ? e.scrollLeft : e.scrollTop) e.scrollTo(d ? 0 : to, d ? to : 0);   // nothing of the canvas scrolls the other way
+          if (Math.abs(to - off[j]!) >= 1 && j < inn.sc) { off[j] = to; inn.ss[j]![0] = to; inv(); }
+        };
+        lays[j] = rec(j, e, "position:absolute;overflow:auto;scrollbar-width:none;overflow-anchor:none;scroll-behavior:auto;pointer-events:none", 2); ends[j] = rec(j, e.appendChild(document.createElement("div")), base, 2);
+        e.addEventListener("scroll", went, { signal: s, passive: true }); e.tabIndex = -1;   // or Chrome makes a Tab stop of what scrolls and holds none
+      }
+      const e = lays[j]!.e;
+      box[0] = x + (o < 0 ? 0 : org[2 * o]!); box[1] = y + (o < 0 ? 0 : org[2 * o + 1]!); box[2] = w; box[3] = h; put(lays[j]!, true);
+      box[0] = w - 1 + (d ? 0 : far); box[1] = h - 1 + (d ? far : 0); box[2] = box[3] = 1; put(ends[j]!, true);
+      if (now && off[j] !== at && e.isConnected) { off[j] = at; if (d) e.scrollTop = at; else e.scrollLeft = at; }
+      const has = now || off[j]! < 0 ? at : off[j]!;
+      org[2 * j] = (d ? 0 : has) - x; org[2 * j + 1] = (d ? has : 0) - y;
+    }
+  };
+  // Puts `e` after what this pass has put into container j (-1: the root) so far; the container's own element first.
+  const slip = (j: number, e: HTMLElement): boolean => {
+    const r = lays[j], p = r ? r.e : root;
+    if (r && r.t !== pass) { r.t = pass; if (slip(up[j]!, p)) off[j] = -1; }
+    const next = tail[j + 1] ? tail[j + 1]!.nextSibling : p.firstChild, moved = next !== e;
+    if (moved) p.insertBefore(e, next);
+    tail[j + 1] = e;
+    return moved;
+  };
   const see = (no: number, id: number, st: number, hash: number) => {
-    const key = st & 4 ? --texts : id, r = recs.get(key) ?? rec(key, document.createElement(st & 4 ? "span" : "button"), 1), e = r.e, B = inn.B;
-    const next = prev ? prev.nextSibling : root.firstChild;
-    if (next !== e) root.insertBefore(e, next);
-    prev = e; r.t = pass; if (!r.m) return;
-    box[0] = B[0]!; box[1] = B[1]!; box[2] = B[2]! - B[0]!; box[3] = B[3]! - B[1]!; put(r, !(st & 32));
-    if (r.h !== hash) { r.h = hash; e.textContent = inn.nm(no); if (st & 128) e.ariaLabel = e.textContent; }   // a slider isn't named by what is in it
+    const tx = st & 4, key = tx ? --texts : id, B = inn.B, c = inn.sa(no, inn.sc), j = c < 0 ? -1 : into[c]!, ox = j < 0 ? 0 : org[2 * j]!, oy = j < 0 ? 0 : org[2 * j + 1]!;
+    const r = recs.get(key) ?? rec(key, document.createElement(tx ? "span" : "button"), tx ? glass : unseen), e = r.e;
+    slip(j, e); r.t = pass; r.p = j; if (!r.m) return;
+    if (tx) { box[0] = B[4]! + ox; box[1] = B[5]! + oy; box[2] = (st >> 12) + inn.a.d * 256; box[3] = B[6]!; } else { box[0] = B[0]! + ox; box[1] = B[1]! + oy; box[2] = B[2]! - B[0]!; box[3] = B[3]! - B[1]!; }
+    put(r, !(st & 32), tx ? st >> 12 : -1);
+    // A text is what a browser's find looks through; what is pressed is named beside its text, which stays out of it.
+    if (r.h !== hash) { r.h = hash; if (tx) e.textContent = inn.nm(no); else e.ariaLabel = inn.nm(no); }
     if (r.s !== st) {
-      r.s = st; e.inert = !!(st & 64); (e as HTMLButtonElement).disabled = !!(st & 1);
-      e.role = st >> 8 ? "heading" : st & 128 ? "slider" : st & 8 ? "switch" : null; e.ariaLevel = st >> 8 ? "" + (st >> 8) : null;
+      const level = (st >> 8) & 7;
+      r.s = st; e.inert = !!(st & 64); (e as HTMLButtonElement).disabled = !!(st & 1); e.ariaHidden = st & 2048 ? "true" : null;
+      e.role = level ? "heading" : st & 128 ? "slider" : st & 8 ? "switch" : null; e.ariaLevel = level ? "" + level : null;
       e.ariaChecked = st & 8 ? "" + !!(st & 16) : null; e.ariaCurrent = st & 2 ? "true" : null;
     }
     if (st & 128 && e.ariaValueNow !== "" + B[4]) { e.ariaValueNow = "" + B[4]; e.ariaValueMin = "" + B[5]; e.ariaValueMax = "" + B[6]; }
   };
   const gone = (r: Rec, key: number) => { if (r.t !== pass && r.m) { r.e.remove(); recs.delete(key); if (key === ui.focusedId) ui.focusedId = 0; } };
   const mirror = () => {
-    due = texts = 0; prev = null; pass++; inn.sem(see); recs.forEach(gone);
+    due = texts = asked = 0; pass++; tail.fill(null); nest(1); inn.sem(see); recs.forEach(gone);
+    for (const r of lays) if (r && r.t !== pass) r.e.remove();
+    nest(1); pin();
     if (inn.sy) { live.textContent = inn.sy; inn.sy = ""; }
     // The Ui's focus becomes the page's. A node the app moved it to (ui.focusedId = id) that can't take it yet (not
     // drawn, still under a closing sheet) gets it as soon as it can; the covered node it left takes nothing with it.
@@ -262,8 +326,10 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     for (let i = 0; i < pins.length; i++) if (pins[i]!.i === ui.hoveredId && pins[i]!.e.matches(":read-write")) c = "text";
     if (c !== cur) canvas.style.cursor = cur = c;
   };
-  // Moves each pinned element onto its node's box, every frame; the DOM is touched only when the box changed.
-  const pin = () => { for (let i = 0; i < pins.length; i++) put(pins[i]!, ui.hitRect(pins[i]!.i, box)); };
+  // Moves each pinned element onto its node's box, every frame, in the scroll container the mirror last found it in.
+  const pin = () => {
+    for (let i = 0; i < pins.length; i++) { const r = pins[i]!, j = r.p, on = ui.hitRect(r.i, box); if (j >= 0) { box[0]! += org[2 * j]!; box[1]! += org[2 * j + 1]!; } put(r, on); }
+  };
   // The selection's menu: Copy and Select all, as buttons of the page, so that the browser takes a press on Copy for
   // the user's. Over a selection a finger made it comes up once the finger is lifted: above the first handle, below
   // the last where there is no room, where it was while neither shows, and not while something covers one. A right
@@ -280,11 +346,12 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
       ms = 2; inv();
     };
   });
-  // The find bar. A browser's own searches the page, and of a canvas the page holds no text to show a place in or to
-  // scroll to, so unless the `find` option is false Ctrl/Cmd+F opens this one instead, every time (once more, it
-  // selects what was typed into it): each place is found by ui.find(), which selects it. Enter goes to the next
-  // and Shift+Enter back, as do the keys a browser has for that, Ctrl/Cmd+G and F3, which would bring its own bar
-  // up; Escape shuts it. While it is open the selection is its place, and brings no menu up.
+  // The find bar. A browser's own finds in the mirror what is text of its own there, not a button's label nor
+  // what runs from one text into the next, so unless the `find` option is false Ctrl/Cmd+F opens this one instead,
+  // every time (once more, it selects what was typed into it): each place is found by ui.find(), which selects
+  // it. Enter goes to the next and Shift+Enter back, as do the keys a browser has for that, Ctrl/Cmd+G and F3,
+  // which would bring its own bar up; Escape shuts it. While it is open the selection is its place, and brings
+  // no menu up.
   const bar = root.appendChild(document.createElement("div")), ask = bar.appendChild(document.createElement("input")), told = bar.appendChild(document.createElement("span"));
   const seek = (step: number) => { const n = ui.find(ask.value, step); told.textContent = ask.value ? n ? inn.B[31] + " of " + n : "Not found" : ""; };
   const shut = () => { ask.blur(); bar.hidden = true; };
@@ -319,7 +386,9 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     dpr = devicePixelRatio || 1;
     const r = canvas.getBoundingClientRect(), f = (k: "width" | "height") => { const p = Math.round(r[k] * dpr) || 1; if (canvas[k] !== p) canvas[k] = p; return p / dpr; };
     vw = f("width"); vh = f("height");
-    root.style.cssText = `position:absolute;left:${canvas.offsetLeft}px;top:${canvas.offsetTop}px;width:${vw}px`;
+    // No larger than the canvas, and cut there: a text lies where it is drawn, also where a clip cut it, and would
+    // make the page larger otherwise. Presses go through it, to the canvas.
+    root.style.cssText = `position:absolute;left:${canvas.offsetLeft}px;top:${canvas.offsetTop}px;width:${vw}px;height:${vh}px;overflow:clip;pointer-events:none;-webkit-text-size-adjust:none;text-size-adjust:none`;
   };
   const renderNow = () => {
     // Also runs outside requestAnimationFrame (a click draws at once): the frame that was asked for is then
@@ -333,7 +402,11 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     // Hover what the frame moved under a still pointer; keep drawing while anything is in motion; otherwise come
     // back when draw asked to (animate(ms)).
     if (inn.h() || ui.animating) inv(); else if (inn.B[16]) wake = window.setTimeout(inv, inn.B[16] - t0);
-    look(); pin(); tip(); zoom(); due ||= window.setTimeout(mirror, 100);
+    look(); nest(); pin(); tip(); zoom();
+    // The mirror follows a tenth of a second after the frames. While something scrolls it waits for that to stop,
+    // up to a second: a list that draws its rows as they come would have every one of them moved in it each time.
+    if (moved && t0 - (asked ||= t0) < 900) { clearTimeout(due); due = 0; }
+    due ||= window.setTimeout(mirror, 100);
     onFrame?.(P.now() - t0, q);
   };
   const inv = inn.Z = () => { if (!dead) { dirty = 1; raf ||= requestAnimationFrame(renderNow); } };
@@ -373,7 +446,10 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   };
   for (const k of "move down up leave cancel".split(" ")) on<PointerEvent>("pointer" + k, e => {
     if (onPointer?.(e, ui)) return inv();
-    const t = e.type[7], d = t === "d", touch = e.pointerType === "touch", ts = e.timeStamp;
+    const t = e.type[7], d = t === "d", touch = e.pointerType === "touch", ts = e.timeStamp, page = getSelection();
+    // What the page has selected in the mirror (a browser leaves its find's last match so) goes with a press, as
+    // on a page.
+    if (d && root.contains(page?.anchorNode ?? null)) page!.removeAllRanges();
     // Under a finger a selection has its handles and its menu, which is away while the finger is down. A press
     // anywhere starts the menu over.
     if (inn.th !== (inn.th = +touch) || (d && ms)) { ms = 0; inv(); } else if (touch && t !== "m" && ui.hasSelection) inv();
@@ -444,7 +520,7 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     if (opts.find !== false && (again || (cmd && k === "f"))) { bar.hidden = false; ask.focus(); if (again) seek(e.shiftKey ? -1 : 1); else ask.select(); e.preventDefault(); }
     if (typing()) return;
     if (cmd && k === "a") { ui.selectAll(); e.preventDefault(); }
-    if (onKeyDown?.(e, ui)) inv();
+    if (onKeyDown?.(e, ui)) { e.preventDefault(); inv(); }
     else if (dy && (over || ui.focusedId) && (ui.wheel(over ? B[9]! : vw / 2, over ? B[10]! : vh / 2, dy) || onWheel?.(0, dy, ui.hoveredId))) { e.preventDefault(); inv(); }
   }, self, true);
   const own = (e: Event) => +((e.target as HTMLElement).dataset.k ?? 0);
@@ -457,15 +533,15 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   // A page coming back to the foreground draws once: a phone may have dropped what the canvas showed.
   on<Event>("visibilitychange", () => { if (!document.hidden) inv(); }, document);
   const ro = new ResizeObserver(() => { sync(); inv(); });
-  menu.style.cssText = "position:absolute;left:4px;top:4px;white-space:nowrap;background:#26272b;color:#fff;font:15px system-ui;border-radius:10px;box-shadow:0 4px 16px #0006;overflow:hidden;user-select:none;-webkit-user-select:none;touch-action:manipulation;display:none";
-  bar.style.cssText = "position:absolute;right:8px;top:8px;padding:4px 4px 4px 8px;white-space:nowrap;background:#26272b;color:#fff;font:14px system-ui;border-radius:10px;box-shadow:0 4px 16px #0006";
+  menu.style.cssText = "position:absolute;left:4px;top:4px;white-space:nowrap;background:#26272b;color:#fff;font:15px system-ui;border-radius:10px;box-shadow:0 4px 16px #0006;overflow:hidden;user-select:none;-webkit-user-select:none;touch-action:manipulation;pointer-events:auto;display:none";
+  bar.style.cssText = "position:absolute;right:8px;top:8px;pointer-events:auto;padding:4px 4px 4px 8px;white-space:nowrap;background:#26272b;color:#fff;font:14px system-ui;border-radius:10px;box-shadow:0 4px 16px #0006";
   ask.style.cssText = "width:150px;margin-right:8px;padding:5px 8px;border:1px solid #fff3;border-radius:6px;background:#0003;color:inherit;font:inherit;outline:0"; told.style.cssText = "opacity:.7;font-variant-numeric:tabular-nums";
   menu.hidden = bar.hidden = lens.hidden = true; menu.onmousedown = e => e.preventDefault(); lens.ariaHidden = "true";
   lens.style.cssText = "position:absolute;left:0;top:0;width:132px;height:44px;border-radius:22px;border:1px solid #fff4;box-shadow:0 4px 16px #0006;pointer-events:none;display:none";
   live.ariaLive = "polite"; live.style.cssText = unseen; canvas.after(root); ro.observe(canvas); sync(); inn.z(dpr); renderNow();
   return {
     ui, invalidate: inv, get api() { return ren.api; },
-    pin(e, i) { pins.push(rec(i, e, 0)); root.append(e); pin(); },
+    pin(e, i) { pins.push(rec(i, e, "", 0)); root.append(e); e.style.pointerEvents = "auto"; pin(); },
     destroy() { if (dead) return; dead = 1; if (inn.Z === inv) inn.Z = null; clearTimeout(wake); clearTimeout(hold); clearTimeout(due); cancelAnimationFrame(raf); cancelAnimationFrame(fr); ro.disconnect(); ac.abort(); ren.destroy(); root.remove(); },
   };
 }

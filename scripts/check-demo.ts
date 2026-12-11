@@ -53,6 +53,7 @@ const setViewport = (width: number, height: number, mobile = false, deviceScaleF
 type Form = { name: string; plan: number; seats: number; yearly: boolean; agreed: boolean; menuOpen: boolean; focused: boolean };
 type Table = { by: number; rising: boolean; chosen: number; scroll: number; first: number; cents: number };
 type Api = { query: string; found: number; entries: number; blocks: number; lines: number; scroll: number; followed: string; searching: boolean };
+type Laid = { texts: number; seen: number; wide: number; off: number; top: number; range: number; page: string; mid: number; line: number[]; grown: boolean };
 type State = { switches: number[]; webgl2: boolean; days: number[]; year: number; pinned: number; sheetOpen: boolean; queue: number[]; scroll: number; particles: number; form: Form; tab: number; table: Table; api: Api };
 const key = (name: string, code: number, more: object = {}): Promise<unknown> => page.send("Input.dispatchKeyEvent", { type: "keyDown", key: name, code: name, windowsVirtualKeyCode: code, ...more });
 const state = (): Promise<State> => js<State>("peek()");
@@ -274,7 +275,7 @@ try {
   const old = await menuAt(); if (old) await click(page, ...old); await sleep(150);
   check(!!old && (await js<string>("self.copied")).slice(-200) === everything.slice(-200), "and where the page has no navigator.clipboard, Copy copies the old way (also with the caret left in the name field)");
   await js("delete navigator.clipboard"); await click(page, 900, 60); await sleep(100);
-  const focus = (): Promise<string> => js(`(() => { const a = document.activeElement; return [a.dataset.k, a.role, a.ariaChecked, a.textContent].join("|"); })()`);
+  const focus = (): Promise<string> => js(`(() => { const a = document.activeElement; return [a.dataset.k, a.role, a.ariaChecked, a.ariaLabel].join("|"); })()`);
   const tree = async (): Promise<string[]> => (await page.send<{ nodes: { role?: { value: string }; name?: { value: string } }[] }>("Accessibility.getFullAXTree")).nodes.map((n) => `${n.role?.value} ${n.name?.value}`);
   for (let i = 0; i < 8; i++) await key("Tab", 9);   // the three tabs, four switches, and the first day
   await sleep(200); await shot("8-focus");
@@ -341,8 +342,8 @@ try {
   await wired();
   const [wx, wy] = await js<number[]>(`(() => { const r = [...document.querySelectorAll("span")].find((e) => e.textContent.startsWith("Swipe across")).getBoundingClientRect(); return [r.x + 60, r.y + r.height / 2]; })()`);
   await touch("touchStart", wx!, wy!); await sleep(600); await touch("touchEnd", wx!, wy!); await settle(200); await shot("10-word-selected");
-  const word = await picked(), e0 = await ends(), m0 = await menuAt(), knob: [number, number] = [e0[3]!, e0[4]! + e0[5]! + 5];
-  check(word === "across" && e0[2]! > 0 && e0[5]! > 0 && e0[3]! > e0[0]! && !!m0 && m0[1]! < e0[1]!, `touch: a rest on a word selects it ("${word}"), with a handle at each end and a menu above`);
+  const word = await picked(), e0 = await ends(), m0 = await menuAt(), knob: [number, number] = [e0[3]!, e0[4]! + e0[5]! + 5], ofPage = await js<string>("getSelection().toString()");
+  check(word === "across" && e0[2]! > 0 && e0[5]! > 0 && e0[3]! > e0[0]! && !!m0 && m0[1]! < e0[1]! && ofPage === "", `touch: a rest on a word selects it ("${word}"), with a handle at each end and a menu above, and nothing of the page's text under it`);
   await swipe(knob, [knob[0] + 80, knob[1]], 0, 120, true);
   const meanwhile = await menuAt(), lensed = await lens(); await shot("10-handle-dragged"); await touch("touchEnd", knob[0] + 80, knob[1]); await settle(200);
   const more = await picked(); await swipe([PW - 8, 600], [PW - 8, 500], 0, 120); await settle(200);
@@ -630,6 +631,32 @@ try {
     await open("#api", "&nofind"); await started(); await settle(); await key("f", 70, { modifiers: 2 }); await key("g", 71, { modifiers: 2 }); await key("F3", 114); await sleep(150);
     const left = [await taken(), await taken("g"), await taken("F3"), (await bar()).open, (await picked()) !== ""];
     check(same(left, [false, false, false, false, false]), "find: with `find: false` Ctrl/Cmd+F, Ctrl/Cmd+G and F3 are left to the browser and the page, and no bar opens");
+    // What the browser's own find then has to go by (its bar cannot be driven from here): the mirror holds each
+    // text the canvas drew, as text of the page, where and as wide as the canvas has it, inside an element that
+    // scrolls as its container does. What the browser scrolls into view there, as its find does a match, the
+    // canvas scrolls to; and a press reaches none of it, so that only the canvas's own text is ever selected by one.
+    const laid = (): Promise<Laid> => js(`(() => {
+      const u = app.ui, inn = u[Object.getOwnPropertySymbols(u)[0]], B = inn.B, root = document.querySelector("canvas").nextElementSibling, at = root.getBoundingClientRect(), spans = root.querySelectorAll("span[data-k]"), lay = root.querySelector("div[tabindex]"), box = lay.getBoundingClientRect();
+      let k = 0, seen = 0, wide = 0, off = 0, line = [0, 0];
+      inn.sem((no, id, st) => {
+        if (!(st & 4)) return;
+        const r = spans[k++].getBoundingClientRect();
+        if (st & 96 || B[2] - B[0] < 8 || B[1] < 0 || B[3] > innerHeight || B[4] !== B[0] || B[5] !== B[1]) return;
+        seen++; wide = Math.max(wide, Math.abs(r.width - (B[2] - B[0]))); off = Math.max(off, Math.abs(r.x - at.x - B[4]), Math.abs(r.y - at.y - B[5]));
+        if (r.width > 300 && r.y > box.y + 100) line = [r.x + 20, r.y + r.height / 2];
+      });
+      return { texts: spans.length, seen, wide, off, top: lay.scrollTop, range: lay.scrollHeight - lay.clientHeight, page: getSelection().toString(), mid: box.y + box.height / 2, line, grown: document.documentElement.scrollWidth > innerWidth || document.documentElement.scrollHeight > innerHeight };
+    })()`);
+    const mem = `[...document.querySelectorAll("span[data-k]")].findLast((e) => e.textContent === "@kite/mem")`;   // that chapter's heading, far down
+    const flat = await laid(); await js(`(${mem}.scrollIntoView({ block: "center" }), 0)`); await settle();
+    const far = await js<number>(`(() => { const r = ${mem}.getBoundingClientRect(); return r.y + r.height / 2; })()`), moved = await laid(), there = (await docs()).scroll; await shot("14-page-scrolled");
+    await js(`(document.querySelector("canvas").nextElementSibling.querySelector("div[tabindex]").scrollTop = 1e9, 0)`); await settle(); const ended = [(await docs()).scroll, (await laid()).top];
+    await mouse(page, "mouseMoved", 640, flat.mid); await key("Home", 36); await settle(); const home = await laid(), [dx, dy] = home.line;
+    await mouseSweep([dx!, dy!], [dx! + 200, dy!]); const pressed = [await picked() !== "", (await laid()).page]; await click(page, 900, 60); await settle();
+    await js(`(() => { const r = document.createRange(); r.selectNodeContents([...document.querySelectorAll("span[data-k]")].find((e) => !e.hidden && e.textContent.length > 20)); getSelection().addRange(r); return 0; })()`); const had = (await laid()).page; await click(page, 900, 60); await settle();
+    const parts = { texts: flat.texts > 3000 && flat.seen > 20 && moved.seen > 20, placed: flat.wide < 4 && flat.off < 1 && moved.wide < 4 && moved.off < 1 && !flat.grown, scrolled: flat.top === 0 && there > 5000 && moved.top === there && Math.abs(far - moved.mid) < 30,
+      ends: flat.range > 30000 && moved.range === flat.range && same(ended, [flat.range, flat.range]) && same([home.top, (await docs()).scroll], [0, 0]), presses: same(pressed, [true, ""]) && had.length > 20 && (await laid()).page === "" };
+    check(Object.values(parts).every(Boolean), `the browser's own find: the mirror holds the ${flat.texts} texts the canvas drew, each where it is drawn and as wide (${flat.seen} in view, the widest ${flat.wide.toFixed(2)} px off at its end), in an element that scrolls as their container does; one of them scrolled into view by the page brings the canvas ${there} px down to it, the end of one is the end of the other (${flat.range} px) and Home takes both back; a drag selects the canvas's text and none of the page's, whose own selection a press lets go${Object.entries(parts).filter((e) => !e[1]).map((e) => " [not: " + e[0] + "]").join("")}`);
     // As a phone: fingers and the keyboard's text.
     await setViewport(PW, PH, true, 3); await page.send("Emulation.setTouchEmulationEnabled", { enabled: true }); await open(""); await started(); await settle(); await shot("14-phone-api");
     const narrow = await docs(); await tap(ID.find); await sleep(250);

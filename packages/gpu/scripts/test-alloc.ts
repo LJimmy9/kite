@@ -1296,6 +1296,7 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   assert.deepEqual(frame(), [
     "0:4:Settings:10,10,58,23",          // a text
     "1:8:Wi-Fi:10,27,210,47",            // a toggle, off, named by the text inside it
+    "0:2052:Wi-Fi:10,27,40,40",          // that text: there for a browser's find, not to be read out once more (2048)
     "2:2:Save:10,51,90,71",              // selected
     "3:1:Delete:10,75,90,95",            // disabled: listed, though it takes no clicks
     "4:0:Close:10,99,210,119",           // named by its label; the icon is `select: false`
@@ -1307,7 +1308,7 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   // The name's hash changes with the name, and with nothing else.
   const hashes: number[] = [], hashOf = (no: number, id: number, st: number, hash: number): void => { hashes.push(hash); void no; void id; void st; };
   inner.sem(hashOf); u.click(1); u.frame(800, 600, 1, drawPage); inner.sem(hashOf); u.frame(800, 600, 1, drawPage); inner.sem(hashOf);
-  assert.notEqual(hashes[1], hashes[7]); assert.deepEqual(hashes.slice(6, 12), hashes.slice(12, 18)); assert.equal(hashes[0], hashes[6]);
+  assert.notEqual(hashes[1], hashes[9]); assert.deepEqual(hashes.slice(8, 15), hashes.slice(15, 22)); assert.equal(hashes[0], hashes[8]);
   // The focus ring: one more quad, 2 px around the node, on top of everything.
   const plain = u.frame(800, 600, 1, drawPage);
   u.focusedId = 2; assert.equal(u.focusedId, 2);
@@ -1317,7 +1318,7 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   // Under a scrim, everything else is covered (64): its own text and button are not. The scrim has an empty label:
   // it takes the clicks, and is no control itself.
   modal = true;
-  assert.deepEqual(frame().map((line) => line.split(":").slice(0, 3).join(":")), ["0:68:Settings", "1:72:Wi-Fi", "2:66:Save", "3:65:Delete", "4:64:Close", "5:32:Far", "0:4:Settings", "7:0:Close"]);
+  assert.deepEqual(frame().map((line) => line.split(":").slice(0, 3).join(":")), ["0:68:Settings", "1:72:Wi-Fi", "0:2116:Wi-Fi", "2:66:Save", "3:65:Delete", "4:64:Close", "5:32:Far", "0:4:Settings", "7:0:Close"]);
   assert.equal(u.hitTest(20, 60), 6);
   modal = false;
   // Reduced motion: springs arrive at once.
@@ -1336,11 +1337,17 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
     if (cover) { ui.col(S.scrim, 30); ui.label(T_X, 0, 0); ui.place(0, 0); ui.end(); }
   };
   const list = (): string[] => { u.frame(800, 600, 1, drawList); seen.length = 0; inner.sem(see); return seen; };
-  assert.deepEqual(list().slice(0, 5), ["0:516:Settings:0,0,48,13", "10:0:Save:0,17,180,47", "11:128:Wi-Fi:0,51,180,81", "12:0:Save:0,85,180,100", "13:0:Save:0,0,200,100"]);
+  assert.deepEqual(list().slice(0, 7), ["0:516:Settings:0,0,48,13", "10:0:Save:0,17,180,47", "0:2052:Save:0,17,24,30", "11:128:Wi-Fi:0,51,180,81", "12:0:Save:0,85,180,100", "0:2052:Save:0,85,24,98", "13:0:Save:0,0,200,100"]);
+  // A text also says where it is itself, clipped or not, in which font (from bit 12) and in which container that
+  // scrolls: what the mirror needs to lay the same text over it, for a browser's find. sl() is that container.
+  const own: number[][] = [];
+  inner.sem((no, id, st) => { if (st & 4) own.push([inner.B[4]!, inner.B[5]!, inner.B[6]!, st >> 12, inner.sa(no, inner.sc)]); void id; });
+  assert.deepEqual([own[0], own[1], own[7]], [[0, 0, 13, 0, 0], [0, 17, 13, 0, 0], [0, 255, 13, 0, 0]], "the last item's text, 155 px below its container");
+  assert.deepEqual([inner.sc, inner.sl(0), ...inner.B.slice(0, 6), inner.ss[0]], [1, -1, 0, 0, 200, 100, 1, 185, slot], "its box, that it scrolls down, by up to 185 px, and that nothing around it scrolls");
   inner.sem((no, id) => { if (id === 11) assert.deepEqual([inner.B[4], inner.B[5], inner.B[6]], [5, 0, 10]); void no; });
   u.focusedId = 17; u.frame(800, 600, 1, drawList);
   assert.deepEqual([slot[0], u.animating], [185, true], "the last item, 185 px down, is scrolled to, and another frame asked for");
-  assert.equal(list()[8], "17:0:Save:0,70,180,100"); assert.equal(u.animating, false);
+  assert.equal(list()[14], "17:0:Save:0,70,180,100"); assert.equal(u.animating, false);
   u.focusedId = 10; list(); assert.equal(list()[1], "10:0:Save:0,8,180,38", "and back up, with 8 px to spare");
   // Rows that fill the container's corner and middle don't cover the ones scrolled away above them: a scrim does.
   u.focusedId = 0; slot[0] = 152; assert.equal(list()[1], "10:0:Save:0,0,200,100");
@@ -1348,7 +1355,7 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   cover = false; slot[0] = 0;
   u.say(T_HEAD, 3, 4); assert.equal(inner.sy, "ting");
   console.log("PASS @kite/gpu mirror: names, states, covered and clipped nodes, click(), label(), focus ring, reduced motion");
-  console.log("PASS @kite/gpu mirror: scrolled-away nodes and scrolling to the focused one, headings, range(), say()");
+  console.log("PASS @kite/gpu mirror: scrolled-away nodes and scrolling to the focused one, headings, range(), say(), each text's own place and container");
 
   const noop = (no: number, id: number, st: number, hash: number): void => { void no; void id; void st; void hash; };
   const semLoop = (count: number): void => { for (let i = 0; i < count; i++) { u.focusedId = 1 + (i & 3); u.frame(800, 600, 1, drawPage); inner.sem(noop); } };

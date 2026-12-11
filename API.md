@@ -10,7 +10,7 @@ Everything `@kite/gpu` and `@kite/mem` export, written from the doc comments in 
 function mount(canvas: HTMLCanvasElement, opts: MountOptions): Promise<MountedApp>
 ```
 
-Draws a Ui on `canvas` and gives it the browser's input: the pointer, fingers, the wheel and keys, text selection with its menu, a find bar on Ctrl/Cmd+F, and the mirror that the Tab key and screen readers use. It draws when something changed and not otherwise, with WebGPU, or with WebGL2 where the browser has none (it throws where it has neither), and resolves once the first frame is drawn.
+Draws a Ui on `canvas` and gives it the browser's input: the pointer, fingers, the wheel and keys, text selection with its menu, a find bar on Ctrl/Cmd+F, and the mirror that the Tab key, screen readers and the browser's own find (a phone's "Find in page") use. It draws when something changed and not otherwise, with WebGPU, or with WebGL2 where the browser has none (it throws where it has neither), and resolves once the first frame is drawn.
 
 ### MountOptions
 
@@ -66,7 +66,7 @@ Every pointer event on the canvas (down, move, up, leave, cancel; mouse, pen and
 onKeyDown?: (e: KeyboardEvent, ui: Ui) => boolean
 ```
 
-Keys pressed outside text inputs; return true to redraw (and to keep Page Up/Down, Home and End from scrolling). Keys typed into an `<input>`, `<textarea>`, `<select>` or contenteditable element never arrive here; listen on `window` yourself for shortcuts that must work there.
+Keys pressed outside text inputs; return true when the key was yours: the frame is drawn again, and neither mount() (Page Up/Down, Home and End scroll) nor the browser (an arrow scrolls what the focus is in) does more. Keys typed into an `<input>`, `<textarea>`, `<select>` or contenteditable element never arrive here; listen on `window` yourself for shortcuts that must work there.
 
 #### menu
 
@@ -82,7 +82,7 @@ What Copy, Select all and Share are called in the menu of selected text, to tran
 find?: boolean
 ```
 
-`false` leaves Ctrl/Cmd+F, Ctrl/Cmd+G and F3 to the browser, whose find bar searches the text of the page around the canvas, and to you (a search field of your own). Otherwise mount() takes them, wherever on the page the keyboard is, for a find bar that searches what the canvas shows with `ui.find()`.
+`false` leaves Ctrl/Cmd+F, Ctrl/Cmd+G and F3 to the browser, whose own find searches the page around the canvas and, in the mirror, the text the canvas drew, and to you (a search field of your own). Otherwise mount() takes them, wherever on the page the keyboard is, for a find bar that searches what the canvas shows with `ui.find()`: buttons' labels and matches across texts too, which the browser's cannot find.
 
 #### api
 
@@ -120,7 +120,7 @@ What is drawing: WebGPU, or WebGL2 where the browser has no WebGPU.
 pin(el: HTMLElement, id: number): void
 ```
 
-Keeps a DOM element (a native `<input>`, say) over interactive node `id`: after every frame it is moved and sized to the node's visible box, and hidden while the node isn't drawn. Give the element `position: absolute`. It becomes the node's place in the Tab order and for a screen reader, so name it (a `<label>`, `aria-label`), and is moved into the mirror, the element mount() puts after the canvas.
+Keeps a DOM element (a native `<input>`, say) over interactive node `id`: after every frame it is moved and sized to the node's visible box, and hidden while the node isn't drawn. Give the element `position: absolute`. It becomes the node's place in the Tab order and for a screen reader, so name it (a `<label>`, `aria-label`), and is moved into the mirror, the element mount() puts after the canvas. The mirror lets presses through to the canvas, so the element is given `pointer-events: auto` to take its own; `none` leaves them to the node.
 
 ### Ui
 

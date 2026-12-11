@@ -89,13 +89,23 @@ export interface UiInternal {
    */
   su(unit: number): boolean; th: number; readonly dm: number;
   /**
-   * What the last frame showed, for the page's mirror of it (the Tab key, a screen reader): calls `see` for each
-   * node that can be pressed and each text outside one, in draw order, with the part of its box that shows in
+   * What the last frame showed, for the page's mirror of it (the Tab key, a screen reader, a browser's find): calls
+   * `see` for each node that can be pressed and each text, in draw order, with the part of its box that shows in
    * B[0…3] (x1, y1, x2, y2). `state`: 1 disabled, 2 selected, 4 a text, 8 a toggle, 16 one that is on, 32 nothing of
-   * it shows, 64 covered by something drawn later (a dialog's scrim), 128 a range() (value, min, max in B[4…6]), and
-   * from bit 8 a heading's level. `hash` is of its name, which nm(node) reads. `sy`: what say() was last given.
+   * it shows, 64 covered by something drawn later (a dialog's scrim), 128 a range() (value, min, max in B[4…6]),
+   * from bit 8 a heading's level, 2048 a text inside something pressed (that thing's name already: there to be
+   * found, not read out), and from bit 12 a text's font; a text's own place, clipped or not, is in B[4…6]: where
+   * its glyphs start, its top and its height. `hash` is of its name, which nm(node) reads. `sy`: what say() was
+   * last given.
    */
   sem(see: (node: number, id: number, state: number, hash: number) => void): void; nm(node: number): string; sy: string;
+  /**
+   * The containers that scroll themselves, as the last frame had them: how many, the slot of each, the one around
+   * node `no` among the first `i` (-1: none), and sl(i), which leaves the box of container `i` in B[0…3] (x, y,
+   * width, height), whether it scrolls down, not across, in B[4] and how far it can in B[5], and returns the one it
+   * is in itself (-1: none; -2: `i` is a list(), which scrolls by the row and is none of these).
+   */
+  readonly sc: number; readonly ss: Uint32Array[]; sa(no: number, i: number): number; sl(i: number): number;
 }
 export const UI_INTERNAL: unique symbol = Symbol("UiInternal");
 
@@ -616,13 +626,14 @@ export class Ui {
     return out;
   }
   private sem(see: (node: number, id: number, state: number, hash: number) => void) {
-    const { ax, I: ni, T, mo, B: b } = this, mark = -this.fc;
+    const { ax, I: ni, F: nf, T, mo, B: b } = this, mark = -this.fc;
     for (let k = 0, ctl = 0, until = 0, box = -1, past = 0; k < this.an; k += 2) {
       const no = ax[k]!, kind = ni[no]! & 7, last = this.le(no), id = kind === 3 ? 0 : ni[no + 1]! >>> 0, lab = this.fm(no, 6), rg = this.fm(no, 7), info = this.ti(id);
-      // Text inside something that can be pressed is that thing's name. One with an empty label() is left out.
-      if (kind === 3 ? no > ctl && no < until : lab >= 0 && !mo[lab + 3]) continue;
-      if (kind !== 3) { ctl = no; until = last + 16; }
-      let st = kind === 3 ? 4 | ((si[((ni[no]! >>> 4) & 0xffff0) + 5]! >> 11) & 0x700) : ((ni[no]! >>> 3) & 3) | (info ? ((info >> 13) & 16) | 8 : 0), h = 0;
+      // Text inside something that can be pressed is that thing's name (2048). One with an empty label() is left out.
+      if (kind !== 3 && lab >= 0 && !mo[lab + 3]) continue;
+      const sb = si[((ni[no]! >>> 4) & 0xffff0) + 5]!;
+      let st = kind === 3 ? 4 | ((sb >> 11) & 0x700) | (no > ctl && no < until ? 2048 : 0) | ((sb & 0xff0) << 8) : ((ni[no]! >>> 3) & 3) | (info ? ((info >> 13) & 16) | 8 : 0), h = 0;
+      if (kind !== 3) { ctl = no; until = last + 16; } else { b[4] = nf[no + 12]!; b[5] = nf[no + 9]!; b[6] = nf[no + 11]!; }
       let own = ax[k + 1]! - (st & 5 ? 1 : 0); if (rg >= 0) { st |= 128; b[4] = mo[rg + 2]!; b[5] = mo[rg + 3]!; b[6] = mo[rg + 4]!; }
       if (lab >= 0) h = hash(h, this.ml[lab / 6]!, mo[lab + 2]!, mo[lab + 3]!);
       else for (let n = no; n <= last; n += 16) { const c = ni[n]! & 7; if (c === 4 || (c === 3 && ni[n + 13] === mark)) h = hash(h, T[n >> 4]!, ni[n + 5]!, ni[n + 6]!); }
@@ -644,6 +655,11 @@ export class Ui {
   }
   private fm(no: number, type: number): number { const mo = this.mo; for (let i = 0; i < this.mn && mo[i]! <= no; i += 6) if (mo[i] === no && mo[i + 1] === type) return i; return -1; }
   private sa(no: number, i: number): number { while (i-- && (this.sr[i] || this.sn[i]! >= no || this.le(this.sn[i]!) < no)); return i; }
+  private sl(i: number): number {
+    const p = this.sn[i]!, nf = this.F, b = this.B;
+    b[0] = nf[p + 8]!; b[1] = nf[p + 9]!; b[2] = nf[p + 10]!; b[3] = nf[p + 11]!; b[4] = +!(this.I[p]! & 7); b[5] = this.sm[i]!;
+    return this.sr[i] ? -2 : this.sa(p, i);
+  }
   private nm(no: number): string {
     const lab = this.fm(no, 6), mo = this.mo;
     return lab < 0 ? this.tx(no, 0, this.le(no), 1 << 30, 4) : DEC.decode(this.ml[lab / 6]!.subarray(mo[lab + 2]!, mo[lab + 2]! + mo[lab + 3]!));
