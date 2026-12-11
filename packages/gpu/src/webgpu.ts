@@ -56,6 +56,12 @@ interface MountHooks {
    * `window` yourself for shortcuts that must work there.
    */
   readonly onKeyDown?: (e: KeyboardEvent, ui: Ui) => boolean;
+  /**
+   * What Copy, Select all and Share are called in the menu of selected text, to translate them. The menu comes up
+   * over a selection a finger made (it has a handle at each end, to drag that end by) and where a right click on
+   * one is. Share is there on a touch screen whose browser can share.
+   */
+  readonly menu?: readonly string[];
   /** `"webgl2"` draws with WebGL2 even where the browser has WebGPU (to see or test the fallback). Left out, WebGPU is used wherever there is one. */
   readonly api?: Renderer["api"];
 }
@@ -194,8 +200,9 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   // -1), box, whether it is the mirror's own, and the name hash, state and pass it was last given.
   type Rec = { e: HTMLElement; i: number; b: Float32Array; m: number; h: number; s: number; t: number };
   const pins: Rec[] = [], recs = new Map<number, Rec>(), box = new Float32Array(4), root = document.createElement("div");
-  // What ui.say() is given goes into `live`, which a screen reader reads out whenever its text changes.
-  const unseen = "position:absolute;margin:0;padding:0;border:0;opacity:0;overflow:hidden;user-select:none;pointer-events:none", live = root.appendChild(document.createElement("div"));
+  // What ui.say() is given goes into `live`, which a screen reader reads out whenever its text changes. None of the
+  // mirror is the browser's to select (Safari goes by the prefixed property): a long press would pick its text up.
+  const unseen = "position:absolute;margin:0;padding:0;border:0;opacity:0;overflow:hidden;user-select:none;-webkit-user-select:none;pointer-events:none", live = root.appendChild(document.createElement("div"));
   let vw = 1, vh = 1, dpr = 1, dirty = 1, raf = 0, dead = 0, cur = "", wake = 0, due = 0, pass = 0, texts = 0, prev: HTMLElement | null = null;
   const rec = (i: number, e: HTMLElement, m: number): Rec => {
     const r = { e, i, b: new Float32Array(4).fill(-1), m, h: -1, s: -1, t: 0 };
@@ -237,6 +244,43 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   const look = () => { const c = ui.hoveredId ? "pointer" : inn.ot() ? "text" : "default"; if (c !== cur) canvas.style.cursor = cur = c; };
   // Moves each pinned element onto its node's box, every frame; the DOM is touched only when the box changed.
   const pin = () => { for (let i = 0; i < pins.length; i++) put(pins[i]!, ui.hitRect(pins[i]!.i, box)); };
+  // The selection's menu: Copy and Select all, as buttons of the page, so that the browser takes a press on Copy for
+  // the user's. Over a selection a finger made it comes up once the finger is lifted: above the first handle, below
+  // the last where there is no room, where it was while neither shows, and not while something covers one. A right
+  // click on a selection puts it there (`ms` 1), Copy and Share put it away (2), and the next press starts over.
+  const menu = root.appendChild(document.createElement("div"));
+  let ms = 0, mx = 0, my = 0;
+  ["Copy", "Select all", "Share"].slice(0, "share" in navigator && matchMedia("(pointer: coarse)").matches ? 3 : 2).forEach((name, i) => {
+    const b = menu.appendChild(document.createElement("button"));
+    b.textContent = opts.menu?.[i] ?? name; b.style.cssText = "border:0;background:none;color:inherit;font:inherit;padding:12px 16px" + (i ? ";border-left:1px solid #fff3" : "");
+    // A page without navigator.clipboard (plain http, some in-app browsers) copies the old way, through the copy event below.
+    b.onclick = () => {
+      if (i === 1) return ui.selectAll();
+      if (i) void navigator.share({ text: ui.selectedText() }).catch(() => 0); else if (navigator.clipboard) void navigator.clipboard.writeText(ui.selectedText()); else document.execCommand("copy");
+      ms = 2; inv();
+    };
+  });
+  // A finger that drags an end of the selection, or rests on a word, covers it: a lens above shows what is under
+  // it half as large again, from the canvas's own pixels right after the frame. The end is the one nearer the finger.
+  const lens = root.appendChild(document.createElement("canvas")), lc = lens.getContext("2d")!;
+  const zoom = () => {
+    const B = inn.B, x = B[9]! - B[28]!, y = B[10]! - B[29]!, e = B[27]! > 0 && (B[24]! <= 0 || Math.abs(x - B[25]!) + Math.abs(y - B[26]!) < Math.abs(x - B[22]!) + Math.abs(y - B[23]!)) ? 25 : 22;
+    const on = inn.th > 0 && tid >= 0 && inn.dg < 0 && inn.dm > 0 && B[e + 2]! > 0, w = 132, h = 44, sw = w / 1.5, sh = h / 1.5, ex = B[e]!, ey = B[e + 1]! + B[e + 2]! / 2;
+    // Shown and hidden by its own style, like the menu: a page's rule for its canvas (display: block) would undo the attribute.
+    if (lens.hidden === on) lens.style.display = (lens.hidden = !on) ? "none" : "block";
+    if (!on) return;
+    if (lens.width !== Math.round(w * dpr)) { lens.width = w * dpr; lens.height = h * dpr; }
+    lc.drawImage(canvas, Math.max(0, Math.min(vw - sw, ex - sw / 2)) * dpr, Math.max(0, Math.min(vh - sh, ey - sh / 2)) * dpr, sw * dpr, sh * dpr, 0, 0, lens.width, lens.height);
+    lens.style.left = Math.max(4, Math.min(vw - w - 4, ex - w / 2)) + "px"; lens.style.top = Math.max(4, Math.min(ey, B[10]!) - h - 36) + "px";
+  };
+  const tip = () => {
+    const B = inn.B, a = B[24]!, z = B[27]!, on = ms < 2 && ui.hasSelection && (ms > 0 || (inn.th > 0 && tid < 0 && a >= 0 && z >= 0));
+    if (menu.hidden === on) menu.style.display = (menu.hidden = !on) ? "none" : "";
+    if (!on || !(ms || a || z)) return;
+    const w = menu.offsetWidth, h = menu.offsetHeight, x = ms ? mx : ((a ? B[22]! : B[25]!) + (z ? B[25]! : B[22]!) - w) / 2;
+    const y = ms ? my : a && B[23]! > h + 24 ? B[23]! - h - 20 : z ? B[26]! + z + 20 : B[23]! + a + 8;
+    menu.style.left = Math.max(4, Math.min(vw - w - 4, x)) + "px"; menu.style.top = Math.max(4, Math.min(vh - h - 4, y)) + "px";
+  };
   const sync = () => {
     dpr = devicePixelRatio || 1;
     const r = canvas.getBoundingClientRect(), f = (k: "width" | "height") => { const p = Math.round(r[k] * dpr) || 1; if (canvas[k] !== p) canvas[k] = p; return p / dpr; };
@@ -249,10 +293,13 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     cancelAnimationFrame(raf); raf = 0; if (!dirty || dead) return; dirty = 0; clearTimeout(wake);
     const t0 = P.now(), q = ui.frame(vw, vh, dpr, draw, t0);
     ren.render(vw, vh, dpr, opts.clearColor);
+    // A selection dragged to the top or the bottom edge scrolls on into what is beyond it.
+    const py = inn.B[10]!, far = py < 40 ? py - 40 : py > vh - 40 ? py - vh + 40 : 0;
+    if (far && inn.dg < 0 && inn.dm && (ui.wheel(inn.B[9]!, py, far / 3) || onWheel?.(0, far / 3, 0))) inv();
     // Hover what the frame moved under a still pointer; keep drawing while anything is in motion; otherwise come
     // back when draw asked to (animate(ms)).
     if (inn.h() || ui.animating) inv(); else if (inn.B[16]) wake = window.setTimeout(inv, inn.B[16] - t0);
-    look(); pin(); due ||= window.setTimeout(mirror, 100);
+    look(); pin(); tip(); zoom(); due ||= window.setTimeout(mirror, 100);
     onFrame?.(P.now() - t0, q);
   };
   const inv = inn.Z = () => { if (!dead) { dirty = 1; raf ||= requestAnimationFrame(renderNow); } };
@@ -280,9 +327,9 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   if (getComputedStyle(canvas).touchAction === "auto") {
     Object.assign(canvas.style, { touchAction: "none", userSelect: "none", webkitUserSelect: "none", webkitTouchCallout: "none", webkitTapHighlightColor: "transparent" });
   }
-  let tid = -1, tx = 0, ty = 0, tdr = 0, tt = 0, vx = 0, vy = 0, fr = 0, ft = 0, hold = 0;
+  let tid = -1, tx = 0, ty = 0, tdr = 0, tt = 0, tn = 0, vx = 0, vy = 0, fr = 0, ft = 0, hold = 0;
   // A finger has rested on a node that asked for a hold (ui.drag(id, ms), ui.toggle()): its drag or sweep begins.
-  const lift = () => { hold = 0; if (inn.lf(true)) inv(); };
+  const lift = () => { hold = tn = 0; if (inn.lf(true)) inv(); };
   // Momentum after a touch drag: px/ms decaying by 0.4% per ms, through the same path as the drag, until it stops.
   const fling = (t: number) => {
     const dt = t - ft, k = .996 ** dt, dx = (vx *= k) * dt, dy = (vy *= k) * dt; ft = t; fr = 0;
@@ -293,9 +340,14 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   for (const k of "move down up leave cancel".split(" ")) on<PointerEvent>("pointer" + k, e => {
     if (onPointer?.(e, ui)) return inv();
     const t = e.type[7], d = t === "d", touch = e.pointerType === "touch", ts = e.timeStamp;
+    // Under a finger a selection has its handles and its menu, which is away while the finger is down. A press
+    // anywhere starts the menu over.
+    if (inn.th !== (inn.th = +touch) || (d && ms)) { ms = 0; inv(); } else if (touch && t !== "m" && ui.hasSelection) inv();
     // One finger at a time: a second finger (a pinch) never presses what is under it.
     if (touch) {
       if (d && (tid < 0 || e.isPrimary)) {
+        // Taps are counted here (a second one selects a word, a third the text): only Chrome counts a finger's for the page.
+        tn = !fr && ts - tt < 400 && (tx - e.offsetX) ** 2 + (ty - e.offsetY) ** 2 < 900 ? tn + 1 : +!fr;
         tid = e.pointerId; tx = e.offsetX; ty = e.offsetY; tt = ts; vx = vy = 0; tdr = fr ? 1 : 0;
         // A finger landing on a fling stops it and drags on, pressing nothing, like native scrolling.
         if (fr) { cancelAnimationFrame(fr); fr = 0; return; }
@@ -309,7 +361,7 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
         if (!tdr && (!inn.dg || hold) && dx * dx + dy * dy > 36) {
           clearTimeout(hold);
           if (hold && !onWheel && !(inn.dh & 0x40000) && (dx * dx > dy * dy || !inn.cs())) { hold = 0; inn.lf(); }
-          else { hold = 0; tdr = 1; if (ui.pointer(-1, -1, false)) inv(); }
+          else { hold = tn = 0; tdr = 1; if (ui.pointer(-1, -1, false)) inv(); }
         }
         if (hold) return;
         if (tdr) {
@@ -331,27 +383,30 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
       else if (!touch) look();
       if (touch && d && inn.dh & 0xffff) hold = window.setTimeout(lift, inn.dh & 0xffff);
       // A lifted finger hovers nothing, so hover styles don't stick after a tap.
-      if (touch && t === "u" && ui.pointer(-1, -1, false)) inv();
+      if (touch && t === "u" && (ui.pointer(-1, -1, false) || (tn > 1 && (ui.hitTest(e.offsetX, e.offsetY), inn.su(tn > 2 ? 2 : 1))))) inv();
     }
   });
-  // A finger resting on the canvas is a hold (a lift, a sweep), never the browser's long-press menu.
-  on<Event>("contextmenu", e => { if (tid >= 0) e.preventDefault(); }, canvas, true);
+  // A finger resting on the canvas is a hold (a lift, a sweep), never the browser's long-press menu. A right click on
+  // a selection gets the selection's menu in the browser's place.
+  on<MouseEvent>("contextmenu", e => { if (tid < 0 && ui.hasSelection) { ms = 1; mx = e.offsetX; my = e.offsetY; inv(); } if (tid >= 0 || ms === 1) e.preventDefault(); }, canvas, true);
   // deltaMode 1/2 (lines/pages, e.g. Firefox) count 32 px per unit, so one notch moves ~3 rows everywhere.
   on<WheelEvent>("wheel", e => {
     const k = e.deltaMode ? 32 : 1, dy = e.deltaY * k;
     if (ui.wheel(e.offsetX, e.offsetY, dy) || onWheel?.(e.deltaX * k, dy, ui.hoveredId, e)) { e.preventDefault(); inv(); }
   }, canvas, true);
-  // Text selected on the canvas is the page's selection as far as the keyboard goes: a second and a third click
-  // select the word and the whole text, Ctrl/Cmd+A everything, and Ctrl/Cmd+C copies it. Not while typing into
-  // an element of the page, which has a selection of its own.
-  const typing = (e: Event) => { const el = e.target as HTMLElement | null, t = el?.tagName; return t === "INPUT" || t === "TEXTAREA" || t === "SELECT" || !!el?.isContentEditable; };
-  on<MouseEvent>("click", e => { if (e.detail > 1 && (ui.hitTest(e.offsetX, e.offsetY), inn.su(e.detail > 2 ? 2 : 1))) inv(); });
-  on<ClipboardEvent>("copy", e => { const text = typing(e) ? "" : ui.selectedText(); if (text) { e.clipboardData?.setData("text/plain", text); e.preventDefault(); } }, document, true);
+  // Text selected on the canvas is the page's selection as far as the keyboard goes: a second and a third press
+  // select the word and the whole text (and dragged on, more of those), Ctrl/Cmd+A everything, and Ctrl/Cmd+C
+  // copies it. Not while typing into an element of the page, which has a selection of its own.
+  // Typing is where the focus is: a copy event may still name a field that was left with its caret in it.
+  const typing = () => { const el = document.activeElement as HTMLElement | null, t = el?.tagName; return t === "INPUT" || t === "TEXTAREA" || t === "SELECT" || !!el?.isContentEditable; };
+  on<MouseEvent>("mousedown", e => { if (e.detail > 1 && !e.button && !inn.th && (ui.hitTest(e.offsetX, e.offsetY), inn.su(e.detail > 2 ? 2 : 1))) inv(); });
+  on<ClipboardEvent>("copy", e => { const text = typing() ? "" : ui.selectedText(); if (text) { e.clipboardData?.setData("text/plain", text); e.preventDefault(); } }, document, true);
   // What onKeyDown leaves of Page Up, Page Down, Home and End scrolls what scrolls itself: under the pointer, or with
   // the keyboard on a node and the pointer away, in the middle of the canvas.
   on<KeyboardEvent>("keydown", e => {
     const k = e.key, B = inn.B, over = B[9]! >= 0, dy = (k === "PageDown" ? .9 : k === "PageUp" ? -.9 : k === "End" ? 1e5 : k === "Home" ? -1e5 : 0) * vh;
-    if (typing(e)) return;
+    if (ms === 1) { ms = 0; inv(); }
+    if (typing()) return;
     if ((e.ctrlKey || e.metaKey) && k === "a") { ui.selectAll(); e.preventDefault(); }
     if (onKeyDown?.(e, ui)) inv();
     else if (dy && (over || ui.focusedId) && (ui.wheel(over ? B[9]! : vw / 2, over ? B[10]! : vh / 2, dy) || onWheel?.(0, dy, ui.hoveredId))) { e.preventDefault(); inv(); }
@@ -366,6 +421,9 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   // A page coming back to the foreground draws once: a phone may have dropped what the canvas showed.
   on<Event>("visibilitychange", () => { if (!document.hidden) inv(); }, document);
   const ro = new ResizeObserver(() => { sync(); inv(); });
+  menu.style.cssText = "position:absolute;left:4px;top:4px;white-space:nowrap;background:#26272b;color:#fff;font:15px system-ui;border-radius:10px;box-shadow:0 4px 16px #0006;overflow:hidden;user-select:none;-webkit-user-select:none;touch-action:manipulation;display:none";
+  menu.hidden = lens.hidden = true; menu.onmousedown = e => e.preventDefault(); lens.ariaHidden = "true";
+  lens.style.cssText = "position:absolute;left:0;top:0;width:132px;height:44px;border-radius:22px;border:1px solid #fff4;box-shadow:0 4px 16px #0006;pointer-events:none;display:none";
   live.ariaLive = "polite"; live.style.cssText = unseen; canvas.after(root); ro.observe(canvas); sync(); inn.z(dpr); renderNow();
   return {
     ui, invalidate: inv, get api() { return ren.api; },

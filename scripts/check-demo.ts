@@ -50,6 +50,14 @@ type Form = { name: string; plan: number; seats: number; yearly: boolean; agreed
 type State = { switches: number[]; webgl2: boolean; days: number[]; year: number; pinned: number; sheetOpen: boolean; queue: number[]; scroll: number; particles: number; form: Form };
 const key = (name: string, code: number, more: object = {}): Promise<unknown> => page.send("Input.dispatchKeyEvent", { type: "keyDown", key: name, code: name, windowsVirtualKeyCode: code, ...more });
 const state = (): Promise<State> => js<State>("peek()");
+// The selection: its text, its two handles (x, top of the line, line height: 0 when there is none), where an item of its
+// menu is (null while the menu is away), and Copy made to write into self.wrote.
+const picked = (): Promise<string> => js("app.ui.selectedText()");
+const ends = (): Promise<number[]> => js(`Array.from(app.ui[Object.getOwnPropertySymbols(app.ui)[0]].B.subarray(22, 28))`);
+const menuAt = (item = "Copy"): Promise<[number, number] | null> => js(`(() => { const b = [...document.querySelectorAll("button")].find((e) => e.textContent === "${item}"), r = b.getBoundingClientRect(); return b.parentElement.hidden ? null : [r.x + r.width / 2, r.y + r.height / 2]; })()`);
+const wired = (): Promise<unknown> => js(`(self.wrote = self.shared = "", navigator.clipboard.writeText = (t) => { self.wrote = t; return Promise.resolve(); }, navigator.share = (d) => { self.shared = d.text; return Promise.resolve(); }, 0)`);
+/** The lens over a selection end under a finger: 0 while hidden, else how many colours it shows (1: nothing was drawn into it). */
+const lens = (): Promise<number> => js(`(() => { const l = document.querySelectorAll("canvas")[1]; if (getComputedStyle(l).display === "none") return 0; const d = l.getContext("2d").getImageData(0, 0, l.width, l.height).data, seen = new Set(); for (let i = 0; i < d.length; i += 64) seen.add((d[i] << 16) | (d[i + 1] << 8) | d[i + 2]); return seen.size; })()`);
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 const started = async (): Promise<void> => {
   for (let i = 0; i < 50 && !(await js<boolean>("typeof app === 'object'")); i++) await sleep(100);
@@ -193,7 +201,9 @@ try {
   await shot("7-sheet");
   const sheet = await rect(ID.sheet), [tx, ty] = await middle(ID.toggle);
   check(!!sheet && sheet[3]! >= 200, "the sheet is up");
-  check((await js<number>(`app.ui.hitTest(${tx}, ${ty})`)) === ID.scrim, "the scrim covers the page");
+  await mouse(page, "mouseMoved", 120, 36); await mouse(page, "mousePressed", 120, 36); await mouse(page, "mouseMoved", 300, 36, 1); await sleep(100);
+  const through = await picked(); await mouse(page, "mouseMoved", 120, 36, 1); await mouse(page, "mouseMoved", -1, -1, 1); await mouse(page, "mouseReleased", -1, -1); await sleep(100);
+  check((await js<number>(`app.ui.hitTest(${tx}, ${ty})`)) === ID.scrim && through === "" && !!(await rect(ID.sheet)), "the scrim covers the page, and the text under it is not selected through it");
   await click(page, tx, ty); await settle();
   check((await rect(ID.sheet)) === null && (await rect(ID.scrim)) === null, "clicking the scrim closes the sheet, and both are gone");
 
@@ -230,15 +240,34 @@ try {
   //     mirror of the controls, ringed, and Enter presses one; a sheet takes the focus; a screen reader is told it all.
   await js(`document.addEventListener("copy", (e) => { self.copied = e.clipboardData.getData("text/plain"); })`);
   await mouseSweep([120, 36], [300, 36]); await sleep(150); await shot("8-selected");
-  const picked = await js<string>("app.ui.selectedText()");
+  const dragged = await picked();
   await key("c", 67, { modifiers: 4, commands: ["copy"] }); await sleep(100);
   await click(page, 640, 60); await sleep(100);
-  check(picked.length > 10 && "springs, glides and fades with no animation state".includes(picked) && (await js<string>("self.copied")) === picked && !(await js<boolean>("app.ui.hasSelection")), `dragging across text selects it ("${picked}"), copying copies it, and a click on nothing lets it go`);
+  check(dragged.length > 10 && "springs, glides and fades with no animation state".includes(dragged) && (await js<string>("self.copied")) === dragged && !(await js<boolean>("app.ui.hasSelection")), `dragging across text selects it ("${dragged}"), copying copies it, and a click on nothing lets it go`);
+  // A second press selects its word at once and, held and dragged on, whole words on either side of it; a third, the text.
+  const press = async (n: number): Promise<string> => { for (let i = 1; i <= n; i++) { if (i > 1) await mouse(page, "mouseReleased", 190, 36, 1, i - 1); await mouse(page, "mousePressed", 190, 36, 1, i); } await sleep(100); return picked(); };
+  const one = await press(2); await mouse(page, "mouseMoved", 280, 36, 1); await sleep(60); const right = await picked(); await mouse(page, "mouseMoved", 130, 36, 1); await mouse(page, "mouseReleased", 130, 36, 1, 2); await sleep(100);
+  const leftward = await picked(), line = "springs, glides and fades with no animation state", tripled = await press(3); await mouse(page, "mouseReleased", 190, 36, 1, 3); await click(page, 640, 60); await sleep(100);
+  check(/^\w+$/.test(one) && right.startsWith(one + " ") && leftward.endsWith(" " + one) && ` ${line} `.includes(` ${right} `) && ` ${line} `.includes(` ${leftward} `) && tripled === line && !(await picked()),
+    `a double click's press selects the word ("${one}"), dragged on it takes whole words on either side ("${right}", "${leftward}"), and a triple click's the text`);
   // A switch's label is text like any other, beside the switch and not part of it.
   const [lx, ly, lw] = await js<number[]>(`(() => { const r = [...document.querySelectorAll("span")].find((e) => e.textContent === "Slow motion").getBoundingClientRect(); return [r.x, r.y + r.height / 2, r.width]; })()`), sw0 = (await state()).switches;
   await mouseSweep([lx! + 1, ly!], [lx! + lw!, ly!]); await sleep(150); await shot("8-label-selected");
-  const named = await js<string>("app.ui.selectedText()"); await click(page, lx! + 10, ly!); await sleep(150);
+  const named = await picked(); await click(page, lx! + 10, ly!); await sleep(150);
   check(named.length > 5 && "Slow motion".startsWith(named) && same((await state()).switches, sw0), `a drag along a switch's label selects it ("${named}"), and neither that nor a click on it flips the switch`);
+  // A right click on a selection brings the selection's menu there, in the browser's place.
+  const rightClick = async (): Promise<void> => { for (const type of ["mousePressed", "mouseReleased"]) await page.send("Input.dispatchMouseEvent", { type, x: lx! + 20, y: ly!, button: "right", clickCount: 1 }); await sleep(150); };
+  await wired(); await mouseSweep([lx! + 1, ly!], [lx! + lw!, ly!]); await sleep(100); await rightClick(); await shot("8-menu");
+  const all = await menuAt("Select all"); if (all) await click(page, ...all); await sleep(150);
+  const everything = await picked(), copyAt = await menuAt(); if (copyAt) await click(page, ...copyAt); await sleep(150);
+  const wrote = await js<string>("self.wrote");   // the frame time in the header changes between two readings: the end is compared
+  check(!!all && Math.abs(all[1]! - ly!) < 60 && everything.length > 200 && wrote.slice(-200) === everything.slice(-200) && !(await menuAt()) && (await picked()).slice(-200) === wrote.slice(-200),
+    `a right click on a selection brings a menu there: Select all (${everything.length} characters), then Copy, which copies them, keeps them selected and puts the menu away`);
+  // A page without navigator.clipboard (plain http, some in-app browsers): Copy goes through the copy event.
+  await js(`(Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true }), self.copied = "", 0)`); await rightClick();
+  const old = await menuAt(); if (old) await click(page, ...old); await sleep(150);
+  check(!!old && (await js<string>("self.copied")).slice(-200) === everything.slice(-200), "and where the page has no navigator.clipboard, Copy copies the old way (also with the caret left in the name field)");
+  await js("delete navigator.clipboard"); await click(page, 640, 60); await sleep(100);
   const focus = (): Promise<string> => js(`(() => { const a = document.activeElement; return [a.dataset.k, a.role, a.ariaChecked, a.textContent].join("|"); })()`);
   const tree = async (): Promise<string[]> => (await page.send<{ nodes: { role?: { value: string }; name?: { value: string } }[] }>("Accessibility.getFullAXTree")).nodes.map((n) => `${n.role?.value} ${n.name?.value}`);
   for (let i = 0; i < 5; i++) await key("Tab", 9);
@@ -258,8 +287,11 @@ try {
   const top0 = (await rect(ID.toggle))![1]!;
   await wheel(page, 200, 400, 300); await settle();
   await shot("9-narrow");
-  const moved = await rect(ID.song + 1);
-  check(!!moved && (await rect(ID.toggle)) === null || (await rect(ID.toggle))![1]! < top0, "narrow: one column, and the wheel scrolls it");
+  // The last quad drawn, rounded: after a scroll, for a second, the thumb at the far edge that shows how far it went.
+  const lastQuad = (): Promise<number[]> => js(`(() => { const u = app.ui, f = new Float32Array(u[Object.getOwnPropertySymbols(u)[0]].quadBuffer, 0, u.quadCount * 8); return [...f.subarray(-8, -4)].map(Math.round); })()`);
+  const moved = await rect(ID.song + 1), thumb = await lastQuad(); await sleep(1100); const later = await lastQuad();
+  check((!!moved && (await rect(ID.toggle)) === null || (await rect(ID.toggle))![1]! < top0) && thumb[0] === 415 && thumb[2] === 3 && thumb[3]! > 24 && thumb[3]! < 760 && (later[0] !== 415 || later[2] !== 3),
+    `narrow: one column, and the wheel scrolls it, with a thumb at the edge for a second (${thumb[3]} px long at ${thumb[1]})`);
   // What is scrolled out of sight is still there for the keyboard: the page scrolls to where it lands, and Home back.
   await js(`document.querySelector('[data-k="${ID.seg}"]').focus()`); await settle(); await shot("9-focus-scrolls");
   const landed = await rect(ID.seg), ringed = await js<number>("app.ui.focusedId"); await key("Home", 36); await settle();
@@ -297,6 +329,36 @@ try {
 
   check(await js<boolean>("matchMedia('(pointer: coarse)').matches") && (await rect(ID.name))![1]! > (await rect(ID.about))![1]!, "phone: one column, read as a touch screen");
   check(await fits([...few(ID.toggle, 3), ...few(ID.day, 7), ID.notify, ID.about, ID.name, ID.plan], 40), "everything to press is on screen and at least 40 px tall");
+
+  // Text under a finger: a rest selects the word and gives it a handle at each end and a menu. A handle drags its
+  // end, a swipe scrolls with the selection kept, Copy copies, and a tap on nothing lets it go.
+  await wired();
+  const [wx, wy] = await js<number[]>(`(() => { const r = [...document.querySelectorAll("span")].find((e) => e.textContent.startsWith("Swipe across")).getBoundingClientRect(); return [r.x + 60, r.y + r.height / 2]; })()`);
+  await touch("touchStart", wx!, wy!); await sleep(600); await touch("touchEnd", wx!, wy!); await settle(200); await shot("10-word-selected");
+  const word = await picked(), e0 = await ends(), m0 = await menuAt(), knob: [number, number] = [e0[3]!, e0[4]! + e0[5]! + 5];
+  check(word === "across" && e0[2]! > 0 && e0[5]! > 0 && e0[3]! > e0[0]! && !!m0 && m0[1]! < e0[1]!, `touch: a rest on a word selects it ("${word}"), with a handle at each end and a menu above`);
+  await swipe(knob, [knob[0] + 80, knob[1]], 0, 120, true);
+  const meanwhile = await menuAt(), lensed = await lens(); await shot("10-handle-dragged"); await touch("touchEnd", knob[0] + 80, knob[1]); await settle(200);
+  const more = await picked(); await swipe([PW - 8, 600], [PW - 8, 500], 0, 120); await settle(200);
+  const e1 = await ends(), went = (await state()).scroll;
+  check(more.length > word.length && more.startsWith(word) && !meanwhile && lensed > 20 && !(await lens()) && (await picked()) === more && went > 50 && Math.abs(e0[1]! - e1[1]! - went) < 2 && !!(await menuAt()),
+    `the last handle drags its end ("${more}") with the menu away and a lens over it meanwhile (${lensed} colours in it), and a swipe scrolls ${went} px with the selection, its handles and its menu kept`);
+  const copy = (await menuAt())!; await touch("touchStart", ...copy); await sleep(40); await touch("touchEnd", ...copy); await settle(200);
+  const copied = await js<string>("self.wrote"), still = await picked(), away = !(await menuAt());
+  await touch("touchStart", PW - 8, 300); await sleep(40); await touch("touchEnd", PW - 8, 300); await settle(200);
+  check(copied === more && still === more && away && !(await js<boolean>("app.ui.hasSelection")), "Copy in the menu copies it and puts the menu away, and a tap on nothing lets the selection go");
+  await toTop();
+  // A finger that rests and moves on without lifting takes whole words, and keeps the one it rested on. Two taps
+  // select a word as well.
+  const off = async (): Promise<void> => { await touch("touchStart", PW - 8, 300); await sleep(40); await touch("touchEnd", PW - 8, 300); await settle(200); };
+  await swipe([wx!, wy!], [wx! - 40, wy!], 600, 120); await settle(200);
+  const words = await picked(); await off();
+  for (let i = 2; i--; ) { await touch("touchStart", wx!, wy!); await sleep(40); await touch("touchEnd", wx!, wy!); await sleep(80); }
+  await settle(200); const twice = await picked(), e2 = await ends(), share = (await menuAt("Share"))!;
+  await touch("touchStart", ...share); await sleep(40); await touch("touchEnd", ...share); await settle(200);
+  const shared = await js<string>("self.shared"), put = !(await menuAt()); await off();
+  check(words === "Swipe across" && twice === "across" && e2[2]! > 0 && shared === twice && put && !(await picked()),
+    `a finger that rests on a word and moves on takes whole words with it ("${words}"), and two taps select one ("${twice}") with its handles, which Share in the menu hands to the system`);
 
   // Switches and checkboxes: a tap flips one. A sweep sets the rest to match: at once when it starts sideways
   // (that can't be a scroll), after a rest when it starts up or down. A plain swipe up or down scrolls the page.
@@ -477,6 +539,7 @@ try {
   // 13. The renderer switch: WebGPU to WebGL2 and back on a running page. What is set stays set, the text field
   //     still takes typing, and one canvas is left each time.
   await navigate(page, pathToFileURL(file).href); await settle();
+  // Two canvases while one renderer is mounted: the page's, and the lens of its selection. More would be one left behind.
   const now = (): Promise<string> => js<string>("app.api + ' ' + document.querySelectorAll('canvas').length");
   const first = await now(), gpuPicture = await grab();
   await tap(ID.day + 6); await tap(ID.toggle + 3); await sleep(1200); await settle(); await shot("13-switched-to-webgl2");
@@ -484,11 +547,11 @@ try {
   await tap(ID.name); await sleep(200); await page.send("Input.insertText", { text: "Lin" }); await sleep(150);
   await tap(ID.day + 5); await settle();
   const onGl = await state();
-  check(first === "webgpu 1" && second === "webgl2 1" && alike(gpuPicture, glPicture) && onGl.webgl2 && onGl.form.name === "Lin" && same(onGl.days, [1, 1, 1, 1, 1, 1, 1]),
+  check(first === "webgpu 2" && second === "webgl2 2" && alike(gpuPicture, glPicture) && onGl.webgl2 && onGl.form.name === "Lin" && same(onGl.days, [1, 1, 1, 1, 1, 1, 1]),
     `the WebGL2 switch changes renderer on a running page: same picture, and it still takes taps and typing (${first} → ${second}, name "${onGl.form.name}")`);
   await tap(ID.toggle + 3); await sleep(1200); await settle(); await shot("13-switched-back");
   const third = await now(), backOn = await state();
-  check(third === "webgpu 1" && !backOn.webgl2 && backOn.form.name === "Lin" && same(backOn.days, [1, 1, 1, 1, 1, 1, 1]) && alike(gpuPicture, await grab()), `and back to WebGPU, with everything as it was (${third})`);
+  check(third === "webgpu 2" && !backOn.webgl2 && backOn.form.name === "Lin" && same(backOn.days, [1, 1, 1, 1, 1, 1, 1]) && alike(gpuPicture, await grab()), `and back to WebGPU, with everything as it was (${third})`);
   }
 } catch (e) {
   console.error(`FAIL ${(e as Error).message}`); failed++;

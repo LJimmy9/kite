@@ -67,13 +67,13 @@ const L = labels({
   queue: "Up next", queueHint: "drag() + glide() + raise()", moved: "Queue reordered",
   sales: "Sales", salesHint: "spring() per bar", months: "JanFebMarAprMayJunJulAugSepOctNovDec", allYear: "Whole year", y0: "2023", y1: "2024", y2: "2025",
   confetti: "Confetti", confettiHint: "sprite() + alpha()", click: coarse ? "Tap anywhere" : "Click anywhere", bits: " particles",
-  sheetTitle: "One draw call", none: "", copy: "Copy", copied: "Copied",
+  sheetTitle: "One draw call", none: "",
   sheetText: "Every box, shadow, gradient and glyph on this page is one instanced quad. Idle, it draws nothing; moving, a frame allocates nothing, so there is no garbage to collect.",
 });
 // Ids name what can be pressed; keys name what moves, from frame to frame.
 export const ID = {
   toggle: 1, notify: 10, about: 11, done: 12, stage: 20, scrim: 21, sheet: 22, day: 30,
-  name: 40, plan: 41, seats: 42, bill: 43, terms: 45, submit: 46, away: 47, copy: 48, option: 50, song: 100, grip: 110, bar: 200, seg: 300,
+  name: 40, plan: 41, seats: 42, bill: 43, terms: 45, submit: 46, away: 47, option: 50, song: 100, grip: 110, bar: 200, seg: 300,
 };
 const K = { card: 0, track: 10, thumb: 20, squash: 26, accent: 30, total: 31, pill: 32, sheet: 33, scrim: 34, bar: 40, song: 60, toast: 100, day: 170, pop: 180, menu: 190, seats: 191, bill: 192, terms: 194, price: 195, shake: 196 };
 
@@ -408,8 +408,6 @@ export function draw(ui: Ui): void {
   menu(ui);
   sheet(ui);
   drawToasts(ui, wide);
-  // A finger has no Ctrl+C: while text is selected, there is a button for it.
-  if (coarse && ui.hasSelection) { ui.row(S.center); ui.place(0, (ui.height | 0) - 64); ui.raise(); if (ui.button(ID.copy, L.copy, S.primary)) { void navigator.clipboard.writeText(ui.selectedText()); ui.deselect(); toast(L.copied); } ui.end(); }
 }
 
 if (typeof document !== "undefined") {

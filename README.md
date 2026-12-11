@@ -247,14 +247,20 @@ of each.
   is a shake: the spring starts 10 px off and bounces home.
 
 **Selecting text.** Text on the canvas is selected as text on a page is: a drag across it (over several texts, in
-reading order), a double click for a word, a triple click for the whole text, Shift to extend, Ctrl/Cmd+A for
-everything, Ctrl/Cmd+C to copy. Under a finger, rest on a word first; a swipe still scrolls. Text inside a row
-that takes clicks selects by a drag and clicks by a click; inside something draggable or a `toggle()`, it drags or
-flips with it, so a label that should be selected goes beside its switch (which `ui.label()` names), not in it. A style with
-`select: false` keeps its text out (an icon, a decoration), and a `button()`'s label is never selected.
-`ui.selectedText()` is the string a Copy button of your own passes on (a finger has no Ctrl+C: the demo draws one
-while `ui.hasSelection`), `ui.selectAll()` and `ui.deselect()` do what they say, and the `selection` option is the
-highlight's colour.
+reading order, scrolling on at the top and the bottom edge), a double click for a word, a triple click for the
+whole text (either one held and dragged on for more words or texts), Shift to extend, Ctrl/Cmd+A for everything,
+Ctrl/Cmd+C to copy, and a right click on it for a menu with Copy and Select all. Under a finger, rest on a word:
+it is selected (move on without lifting for the words beside it), with a handle at each end to drag that end by
+(a lens above the finger shows what it covers) and the same menu above it once the finger is lifted, with Share
+where the browser can. A swipe still scrolls, and the selection goes along;
+a tap on text or on nothing lets it go. mount()'s `menu` option names the items in another language. Text
+inside a row that takes clicks selects by a drag and clicks by a click; inside something draggable or a
+`toggle()`, it drags or flips with it, so a label that should be selected goes beside its switch (which
+`ui.label()` names), not in it. A style with `select: false` keeps its text out (an icon, a decoration), a
+`button()`'s label is never selected, and neither is text under what is drawn over it and takes presses (a
+sheet's scrim). `ui.selectedText()` is the string a Copy button of your own passes on
+(pressing a button keeps the selection), `ui.selectAll()` and `ui.deselect()` do what they say, and the
+`selection` option is the highlight's colour and the handles'.
 
 **Keyboard and screen readers.** A canvas has neither, so mount() keeps a mirror of each frame in the page, right
 after the canvas: an invisible `<button>` over every node that can be pressed and a `<span>` over every text
@@ -343,7 +349,9 @@ scrim and sheet as well if something under them is raised. For a box that is jus
 
 **Scrolling.** `vlist(total, slot, count, drawRow)` scrolls a list by whole rows; for anything else, open a clipped
 container and call `ui.scrollSlot(slot)` with a one-element `Uint32Array`: wheel, touch drags and flings move the
-slot by the pixel, and layout clamps it to the content. `ui.scroll(px)` scrolls by an offset you manage.
+slot by the pixel, and layout clamps it to the content. For a second after it moved, what scrolls itself shows a
+thumb along its far edge, as a phone does (the `scrollbar` option is its colour, 0 for none). `ui.scroll(px)`
+scrolls by an offset you manage.
 
 **Themes and resizable sizes.** Styles are registered once, but `style(input, id)` rewrites one in place and
 `styles(dark, S)` rewrites a whole record; redraw afterwards. Every node using the style changes, so values that

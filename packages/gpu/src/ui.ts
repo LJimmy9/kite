@@ -68,16 +68,25 @@ export interface UiOptions {
    */
   readonly maxNodes?: number; readonly maxQuads?: number;
   readonly rootStyle?: Style;
-  /** The colour behind selected text (default 0x3b82f670), and of the ring around the node the keyboard is on (0x93c5fdff). */
-  readonly selection?: number; readonly focusRing?: number;
+  /**
+   * The colour behind selected text (default 0x3b82f670; opaque, of a finger's handles on it), of the ring around
+   * the node the keyboard is on (0x93c5fdff), and of the thumb that shows for a second, along the far edge of what
+   * scrolls itself, where it has been scrolled to (0x80808099; 0 for none).
+   */
+  readonly selection?: number; readonly focusRing?: number; readonly scrollbar?: number;
 }
 export interface UiInternal {
   a: FontAtlas; readonly quadBuffer: ArrayBuffer; readonly f: Float32Array;
   readonly K: number; V: number; z(dpr: number): void; readonly B: Float64Array;
   /** Set by mount: draws a frame soon (invalidate()). The draggable id under a press; hovers what is under a still pointer. */
   Z: (() => void) | null; readonly dg: number; readonly dh: number; h(): boolean; lf(rest?: boolean): boolean; cs(): boolean;
-  /** Whether the pointer is over selectable text; selects the word (1) or the whole text (2) at the point last hit-tested. */
-  ot(): boolean; su(unit: number): boolean;
+  /**
+   * Whether the pointer is over selectable text; selects the word (1) or the whole text (2) at the point last hit-tested.
+   * `th`: the pointer is a finger, so a selection has a handle at each end, to drag it by. Where they are is in
+   * B[22…27]: x, the top of its line and the line's height of the first, then of the last (0: out of sight, -1:
+   * under something drawn later that takes presses, a sheet's scrim). `dm`: the pressed node's hold has begun.
+   */
+  ot(): boolean; su(unit: number): boolean; th: number; readonly dm: number;
   /**
    * What the last frame showed, for the page's mirror of it (the Tab key, a screen reader): calls `see` for each
    * node that can be pressed and each text outside one, in draw order, with the part of its box that shows in
@@ -95,6 +104,16 @@ const MAX_DEPTH = 32, LAYOUT_UNDERFLOW = 1, LAYOUT_TOO_DEEP = 2;
 const AUTO_BASE = 1 << 29;
 /** What is pressed while a press on text may become a selection: no node's id. */
 const TEXT = -2, DEC = new TextDecoder();
+// A word, as browsers have it: letters, digits, "_" and what lies beyond ASCII other than punctuation and symbols
+// (the Latin-1 ones, U+2000…2BFF, U+3000…303F and past U+FFFF: “ ” — − · … → 、 and emoji), with the apostrophe
+// (' or ’) between two of those (it's) and the "," or "." between two digits (178,648.50). Whether byte `i` of
+// `t`, a text from `lo` to `hi`, is in one; `first` is where its character begins.
+const dig = (c: number) => c > 47 && c < 58, first = (t: Uint8Array, i: number) => { while ((t[i]! & 0xc0) === 0x80) i--; return i; };
+const aln = (t: Uint8Array, i: number) => { const c = t[i]!, d = t[i + 1]!; return c > 127 ? !(c === 0xc2 || c > 0xef || (c === 0xe2 && d < 0xb0) || (c === 0xe3 && d === 0x80)) : dig(c) || ((c | 32) > 96 && (c | 32) < 123) || c === 95; };
+const inWord = (t: Uint8Array, i: number, lo: number, hi: number) => {
+  const c = t[i = first(t, i)]!, curly = c === 0xe2 && t[i + 1] === 0x80 && t[i + 2] === 0x99, r = i + (curly ? 3 : 1);
+  return aln(t, i) || (i > lo && r < hi && (c === 39 || curly ? aln(t, first(t, i - 1)) && aln(t, r) : (c === 44 || c === 46) && dig(t[i - 1]!) && dig(t[r]!)));
+};
 /** A 30-bit hash of `n` bytes of `t` from `o`, continuing from `h`. */
 const hash = (h: number, t: Uint8Array, o: number, n: number) => { for (const e = o + n; o < e; o++) h = Math.imul(h ^ t[o]!, 0x1000193); return (h ^ n) & 0x3fffffff; };
 /** Scrolling lists tracked per frame (more are drawn but don't scroll themselves); wheel pixels per row. */
@@ -137,7 +156,8 @@ const MAX_LISTS = 16, WHEEL_PX_PER_ROW = 32, NO_SLOT = new Uint32Array(1);
 //   press began, 13 the frame's real dt, 14–15 the duration and bounce st() uses (fractions passed as arguments
 //   would be boxed), 16 the time draw asked to be woken at (0: none), 17–18 the point being hit-tested,
 //   19 `speed` (as a field, its first fraction would change the field's type and de-optimise every method),
-//   20–21 how far the node dropped this frame was dragged.
+//   20–21 how far the node dropped this frame was dragged, 22–27 the selection's handles (UiInternal.th), 28–29 how far
+//   from the selection's end the pointer dragging it was pressed, 30 when the last scroll's thumb came up.
 // Modifiers (mo, Float64): 6 slots each, in node order: node offset, type, then up to four values. Types: 0 alpha
 //   (0–255), 1 shift (dx, dy), 2 colour (high and low 16 bits), 3 glide (key, parent offset, ms, bounce), 4 size
 //   (w, h), 5 raise, 6 label (start and length of its bytes, which are in ml[modifier index]), 7 range (value, min, max).
@@ -221,8 +241,12 @@ export class Ui {
   //   dl/dn  held nodes drawn (draggables, toggles): pairs of id and info (hold ms | 0x10000 toggle | 0x20000 on)
   //   dg/dh  the one pressed and its info   dm  its hold began (it is dragged; a sweep is on)   dk  dropped this frame
   //   tm/sp  toggles a sweep reached since the last draw   pv  what it sets them to
-  //   se  the selection: its anchor and far end (node, byte), then the same two in reading order (a node of 0: none)
-  //   cb  the byte ca() found                              co  colours: the selection's, the focus ring's
+  //   se  the selection: its anchor and far end (node, byte), then the same two in reading order (a node of 0: none),
+  //       then the text position last found under the pointer that drags its far end, the unit it grows by (1 words,
+  //       2 whole texts) with the bytes of the one it began on, and wd()'s answer
+  //   cb  the byte ca() found                 co  colours: the selection's, the focus ring's, the handles', the thumb's
+  //   sw  the slot that was scrolled last, while its thumb shows (since B[30]; -1: since the frame to come)
+  //   th  the selection has handles (UiInternal)
   //   ra/rf  the bytes its two ends were made on: when a frame draws other text in their place, it is let go
   //   ax/an  what the frame showed that a mirror of it holds (sem()): pairs of a node and the hit count before it
   //   ml  the bytes of label()s, by modifier   fo  the focused id   rv  the keyboard has just arrived on it   sy  say()'s text
@@ -235,20 +259,20 @@ export class Ui {
   declare private a: FontAtlas; declare private r: Style; declare private co: Int32Array;
   private quadBuffer = new ArrayBuffer(0); private f = new F32(0); private u = new I32(0); private c = new F32(0);
   private F = new F32(0); private I = new I32(0); private H = new F32(0); private D = new U32(0); private T: Uint8Array[] = []; private ax = new I32(0);
-  private S = new I32(32); private B = new Float64Array(22); private rl = new I32(32); private Z: (() => void) | null = null;
-  private mo = new Float64Array(192); private as = new Float64Array(72); private dl = new I32(32); private tm = new I32(16); private se = new I32(8);
+  private S = new I32(32); private B = new Float64Array(31); private rl = new I32(32); private Z: (() => void) | null = null;
+  private mo = new Float64Array(192); private as = new Float64Array(72); private dl = new I32(32); private tm = new I32(16); private se = new I32(15);
   private ak = new I32(0); private af = new I32(0); private av = new Float64Array(0); private aK = new I32(0); private aF = new I32(0); private aV = new Float64Array(0);
   private sn = new I32(MAX_LISTS); private sr = new I32(MAX_LISTS); private sm = new U32(MAX_LISTS); private ss = new Array<Uint32Array>(MAX_LISTS).fill(NO_SLOT);
   private v = 0; private p = 0; private k = 0; private d = 0; private N = 0; private Q = 0; private C = 0; private K = 1; private e = 0; private P = 0; private y = 0;
   private V = 0; private oQ = 0; private lb = 0; private ai = 0; private sc = 0; private wa = 0; private W = 0; private G = 0; private A = 0; private fc = 0; private pd = 0;
   private mn = 0; private ac = 0; private dn = 0; private dg = 0; private dm = 0; private dk = 0; private dh = 0; private pv = 0; private sp = 0; private cb = 0; private an = 0;
-  private fo = 0; private rv = 0; private sy = ""; private ra: Uint8Array | undefined = undefined; private rf: Uint8Array | undefined = undefined; private ml: Uint8Array[] = [];
+  private fo = 0; private rv = 0; private th = 0; private sw: Uint32Array | null = null; private sy = ""; private ra: Uint8Array | undefined = undefined; private rf: Uint8Array | undefined = undefined; private ml: Uint8Array[] = [];
   /** Springs and glides arrive at once: set from the system's "reduce motion" setting by mount(). */
   still = false;
   readonly [UI_INTERNAL] = this as unknown as UiInternal;
   constructor(o: UiOptions) {
     this.a = FontAtlas.create(o.fonts, (globalThis as { devicePixelRatio?: number }).devicePixelRatio || 1, o.extraChars); this.r = o.rootStyle ?? S_ROOT;
-    this.co = new I32([o.selection ?? 0x3b82f670, o.focusRing ?? 0x93c5fdff]); this.B[19] = 1; this.B[9] = this.B[10] = -1;
+    const sel = o.selection ?? 0x3b82f670; this.co = new I32([sel, o.focusRing ?? 0x93c5fdff, sel | 255, o.scrollbar ?? 0x80808099]); this.B[19] = 1; this.B[9] = this.B[10] = -1;
     this.gN(o.maxNodes ?? 256); this.gQ(o.maxQuads ?? 2048);
   }
 
@@ -353,7 +377,8 @@ export class Ui {
    * Feeds pointer input (x, y < 0 means the pointer left). Returns true when hover, press or click changed.
    * `pointer(-1, -1, false)` also cancels a press without a click, e.g. when a long-press or pinch takes over.
    * A press on text that is then dragged selects it; with `extend` (the Shift key) the press itself extends the
-   * selection to where it lands.
+   * selection to where it lands. What was selected is let go by a click on text or on nothing, not by the press: one
+   * that is taken away (a finger's, to scroll) leaves it.
    */
   pointer(x: number, y: number, down: boolean, extend = false): boolean {
     // A move redraws when draw read the pointer's position.
@@ -367,40 +392,62 @@ export class Ui {
 
   /** The pointer is at B[17..18] with the button `down`: updates hover, press, click and drag. */
   private g(down: boolean, extend: boolean): boolean {
-    const b = this.B, wasHovered = this.v, wasPressed = this.p, x = b[17]!, y = b[18]!;
+    const b = this.B, s = this.se, wasHovered = this.v, wasPressed = this.p, x = b[17]!, y = b[18]!;
     let hit = x < 0 || y < 0 ? 0 : this.ht(), dragged = 0;
     if (down && !this.d) {
-      this.p = hit; b[11] = x; b[12] = y; this.dm = this.dg = this.dh = 0;
-      for (let l = this.dl, i = this.dn << 1; hit && (i -= 2) >= 0; ) if (l[i] === hit) { this.dg = hit; this.dh = l[i + 1]!; }
-      const s = this.se, had = s[4] !== s[6] || s[5] !== s[7], no = this.dg ? 0 : this.ca();
-      if (no && !b[0]) {
-        // On text: dragged from here, it is selected (a finger rests on it first, so that its swipes still scroll).
-        // The press puts the selection's anchor here, or with Shift its far end, and what was selected is let go.
-        this.dg = TEXT; this.dh = 450 | 0x40000; extend &&= s[0]! > 0;
-        if (extend) { this.dm = 1; this.p = 0; }
-        this.sx(no, this.cb, !extend); dragged = +(had || extend);
-      } else if (!hit && had) { s.fill(0); dragged = 1; }
+      this.p = hit; b[11] = x; b[12] = y; b[28] = b[29] = s[10] = this.dm = this.dg = this.dh = 0;
+      // On a handle of the selection (within a finger of its knob, the nearer of the two): that end follows the
+      // pointer from here, as far from it as it was pressed, and the other end stays.
+      let k = -1, near = 576;
+      for (let i = 2; i--; ) { const o = 22 + i * 3, lf = b[o + 2]!, dx = x - b[o]!, dy = y - b[o + 1]! - (i ? lf + 5 : -5), e = dx * dx + dy * dy; if (lf > 0 && e < near) { near = e; k = i; } }
+      if (k >= 0) {
+        const o = 22 + k * 3, i = 4 + k * 2, no = s[i]!, byte = s[i + 1]!;
+        b[28] = x - b[o]!; b[29] = y - b[o + 1]! - b[o + 2]! * .5;
+        this.sx(s[10 - i]!, s[11 - i]!, true); this.sx(s[8] = no, s[9] = byte, false); this.dg = TEXT; this.dm = dragged = 1; this.p = 0;
+      } else {
+        for (let l = this.dl, i = this.dn << 1; hit && (i -= 2) >= 0; ) if (l[i] === hit) { this.dg = hit; this.dh = l[i + 1]!; }
+        const no = this.dg ? 0 : this.ca();
+        if (no && !b[0]) {
+          // On text: dragged from here, it is selected (a finger rests on it first, so that its swipes still scroll).
+          // With Shift the press puts the selection's far end here. Otherwise what is selected stays until then.
+          this.dg = TEXT; this.dh = 450 | 0x40000;
+          if (extend && s[0]! > 0) { this.dm = dragged = 1; this.p = 0; this.sx(no, this.cb, false); }
+        }
+      }
     } else if (!down && this.d) {
       // A drag ends as a drop, never a click. A toggle that was only tapped is swept alone.
       // The drop's distance is kept apart: a lifted finger's pointer leaves before the drop's frame is drawn.
       // (And one that is cancelled is gone at the release: its drop is where it was last seen.)
       if (this.dm) { this.dk = this.dg; b[20] = (x < 0 ? b[9]! : x) - b[11]!; b[21] = (y < 0 ? b[10]! : y) - b[12]!; }
-      else if (this.p && hit === this.p) { this.k = hit; this.sb(); }
+      else {
+        if (this.p && hit === this.p) { this.k = hit; this.sb(); }
+        // A click on text or on nothing lets the selection go, and one on text leaves its anchor there (for Shift).
+        // Not the second or third of a double or triple click, which has just selected.
+        if (x >= 0 && !s[10] && (this.dg === TEXT || !this.p)) { dragged = +this.hasSelection; this.sx(this.dg === TEXT ? this.ca() : 0, this.cb, true); }
+      }
       this.p = this.dg = this.dm = 0;
     } else if (this.dg) {
       const dx = x - b[11]!, dy = y - b[12]!, px = b[9]!, py = b[10]!;
-      if (dx * dx + dy * dy > 16) this.lf();
-      if (this.dm && (x !== px || y !== py)) {
-        dragged = 1;
-        if (this.dg === TEXT) { b[17] = x; b[18] = y; const no = this.ca(); if (no) this.sx(no, this.cb, false); }
-        else if (this.dh & 0x10000) {
-          // A sweep reaches every toggle between the last position and this one, in steps of 8 px or less, so a
-          // fast one skips none.
-          const n = ((Math.sqrt((x - px) * (x - px) + (y - py) * (y - py)) / 8) | 0) + 1;
-          for (let i = 1, last = 0; i <= n; i++) {
-            b[17] = px + (x - px) * i / n; b[18] = py + (y - py) * i / n;
-            const over = this.ht(); if (over && over !== last) this.pt(last = over);
-          }
+      if (dx * dx + dy * dy > 16 && this.lf()) dragged = 1;
+      const moved = this.dm > 0 && (x !== px || y !== py);
+      if (moved) dragged = 1;
+      if (this.dm && this.dg === TEXT) {
+        // The selection's far end goes where the pointer does, also when a frame has scrolled other text under it.
+        // After a double or triple click or a finger's rest it grows by words or whole texts: from the one it began
+        // on to the one under the pointer, on either side.
+        b[17] = x - b[28]!; b[18] = y - b[29]!; const no = this.ca(), byte = this.cb, a = s[0]!;
+        if (no && (no !== s[8] || byte !== s[9])) {
+          if (s[10]) { this.wd(no, byte, s[10]!); const back = no < a || (no === a && s[13]! < s[11]!); this.sx(a, s[back ? 12 : 11]!, true); this.sx(no, s[back ? 13 : 14]!, false); }
+          else this.sx(no, byte, false);
+          s[8] = no; s[9] = byte; dragged = 1;
+        }
+      } else if (moved && this.dh & 0x10000) {
+        // A sweep reaches every toggle between the last position and this one, in steps of 8 px or less, so a
+        // fast one skips none.
+        const n = ((Math.sqrt((x - px) * (x - px) + (y - py) * (y - py)) / 8) | 0) + 1;
+        for (let i = 1, last = 0; i <= n; i++) {
+          b[17] = px + (x - px) * i / n; b[18] = py + (y - py) * i / n;
+          const over = this.ht(); if (over && over !== last) this.pt(last = over);
         }
       }
     }
@@ -415,30 +462,35 @@ export class Ui {
   /**
    * The hold on the pressed node begins, by movement or because its host says the finger has rested long enough
    * (`rest`): from here on it is dragged or, a toggle, flipped, with a sweep under way. Text is selected from where
-   * it was pressed, starting with the word a finger rested on. False if there is nothing to begin.
+   * it was pressed (what was selected is let go), or from the word or whole text a double or triple click or a
+   * finger's rest has just selected there, by words or whole texts. False if there is nothing to begin.
    */
   private lf(rest = false): boolean {
     const b = this.B;
     if (!this.dg || this.dm) return false;
     this.dm = 1;
-    if (this.dg > 0) this.sb(); else { this.p = 0; b[17] = b[11]!; b[18] = b[12]!; if (rest) this.su(1); }
+    if (this.dg > 0) this.sb(); else { const s = this.se; this.p = 0; b[17] = b[11]!; b[18] = b[12]!; if (!s[10]) this.sx(s[8] = this.ca(), s[9] = this.cb, true); if (rest) this.su(1); }
     return true;
   }
   /**
    * The text position nearest the point in B[17…18]: returns the node of the selectable text drawn in the last frame
-   * that is closest (above and below count before left and right; 0: there is none), and leaves the byte in `cb`
-   * and the distance in B[0] (0: the point is on the text's box).
+   * and not covered that is closest (above and below count before left and right; 0: there is none), and leaves the
+   * byte in `cb` and the distance in B[0] (0: the point is on the text's box).
    */
   private ca(): number {
-    const { F: nf, I: ni, B: b, a: at } = this, x = b[17]!, y = b[18]!, mark = -this.fc;
+    const { F: nf, I: ni, B: b, a: at, ax } = this, x = b[17]!, y = b[18]!;
     let best = 0, d = 1e18;
-    for (let no = this.N << 4; (no -= 16) > 0; ) {
-      // Only the part inside its clip can be pointed at.
-      if ((ni[no]! & 7) !== 3 || ni[no + 13] !== mark || !this.vb(no)) continue;
+    for (let k = this.an; (k -= 2) >= 0; ) {
+      // Only the part inside its clip can be pointed at, and not through what was drawn later and takes presses
+      // there (a sheet's scrim): the topmost hit box at its point nearest the pointer is one from before it.
+      const no = ax[k]!;
+      if ((ni[no]! & 7) !== 3 || !this.vb(no)) continue;
       const e = (y < b[1]! ? b[1]! - y : y > b[3]! ? y - b[3]! : 0) * 4096 + (x < b[0]! ? b[0]! - x : x > b[2]! ? x - b[2]! : 0);
-      if (e < d) { d = e; best = no; }
+      if (e >= d) continue;
+      b[17] = x < b[0]! + 1 ? b[0]! + 1 : x > b[2]! - 1 ? b[2]! - 1 : x; b[18] = y < b[1]! + 1 ? b[1]! + 1 : y > b[3]! - 1 ? b[3]! - 1 : y;
+      if (this.hx() < ax[k + 1]!) { d = e; best = no; }
     }
-    b[0] = d;
+    b[0] = d; b[17] = x; b[18] = y;
     if (best) {
       const o = ni[best + 5]!, f = (si[((ni[best]! >>> 4) & 0xffff0) + 5]! >>> 4) & 255;
       this.cb = at.mi(f, this.T[best >> 4]!, o, ni[best + 6]!, nf, best + 14, (x - nf[best + 12]!) * at.d) - o;
@@ -462,17 +514,22 @@ export class Ui {
   }
   /**
    * Selects the word (`unit` 1) or the whole text (2) at the point in B[17…18], if that is the text the last press
-   * landed on: a double or triple click, a finger's rest. False if it is not.
+   * landed on: a double or triple click, a finger's rest. A press that is held then drags on by that unit. False
+   * if it is not.
    */
   private su(unit: number): boolean {
-    const no = this.ca(), ni = this.I, t = this.T[no >> 4]!, o = ni[no + 5]!, n = ni[no + 6]!;
-    let from = unit > 1 ? 0 : this.cb, to = unit > 1 ? n : from;
-    if (!no || this.B[0]! > 0 || no !== this.se[0]) return false;
-    // A word: letters, digits, "_", "'" and anything beyond ASCII, on either side of the caret.
-    const word = (c: number) => c > 127 || (c > 47 && c < 58) || ((c | 32) > 96 && (c | 32) < 123) || c === 95 || c === 39;
-    if (unit < 2) { while (from > 0 && word(t[o + from - 1]!)) from--; while (to < n && word(t[o + to]!)) to++; }
-    this.sx(no, from, true); this.sx(no, to, false);
+    const no = this.ca(), s = this.se;
+    if (!no || this.B[0]! > 0 || no !== s[0]) return false;
+    this.wd(s[8] = no, s[9] = this.cb, s[10] = unit);
+    this.sx(no, s[11] = s[13]!, true); this.sx(no, s[12] = s[14]!, false);
     return true;
+  }
+  /** Leaves in se[13…14] where the word (`unit` 1) or the whole text (2) around `byte` of text node `no` begins and ends. */
+  private wd(no: number, byte: number, unit: number) {
+    const s = this.se, t = this.T[no >> 4]!, o = this.I[no + 5]!, n = o + this.I[no + 6]!;
+    let from = unit > 1 ? o : o + byte, to = unit > 1 ? n : from;
+    if (unit < 2) { while (from > o && inWord(t, from - 1, o, n)) from--; while (to < n && inWord(t, to, o, n)) to++; }
+    s[13] = from - o; s[14] = to - o;
   }
   private ot(): boolean { const b = this.B; b[17] = b[9]!; b[18] = b[10]!; return b[9]! >= 0 && this.ca() > 0 && !b[0]; }
   /** Whether any text is selected. */
@@ -904,7 +961,7 @@ export class Ui {
       const unit = r ? nf[r + 11 - (this.I[p]! & 7)]! || WHEEL_PX_PER_ROW : 1;
       const rows = Math.trunc((this.wa += dy) / unit), next = at + rows;
       this.wa -= rows * unit;
-      slot[0] = next < 0 ? 0 : next > max ? max : next;
+      slot[0] = next < 0 ? 0 : next > max ? max : next; this.sw = slot; this.B[30] = -1;
       return true;
     }
     return false;
@@ -1052,7 +1109,7 @@ export class Ui {
     // nodes being encoded, layer -1 the tree itself.
     let raised = this.rl, layers = 0, layer = -1, lo = 0, hi = count;
     const hf = this.H, hId = this.D;
-    let qO = 0, hitCount = 0, clipCount = 1, an = 0, ring = 0;
+    let qO = 0, hitCount = 0, clipCount = 1, an = 0, ring = 0, h0 = 0, h1 = 0, c0 = 0, c1 = 0;
     // Modifiers: mc is the next one (they are in node order); al the opacity in force (0 … 256) until node fadeEnd,
     // with the scopes around it stacked in `fades`; ev the next node at which either changes.
     let mc = 0, sp = 0, al = 256, fadeEnd = 1e9, ev = mn ? mo[0]! : 1e9;
@@ -1180,16 +1237,18 @@ export class Ui {
           // Text that can be selected says so, and where its glyphs start, for ca() and selectedText().
           nf[no + 12] = tx;
           if (kind === 3) { ni[no + 13] = sm & 0x40000 ? 0 : -frameNo; if (!(sm & 0x40000)) { ax[an] = no; ax[an + 1] = hitCount; an += 2; } }
-          if (tx + nf[no + 7]! + lf < cx || tx - lf > cx + cl[cp + 2]! || top + lf * 2 < cy || top - lf > cy + cl[cp + 3]!) continue;
           if (no >= s0 && no <= s1 && ni[no + 13] === -frameNo) {
-            // The selected part of this text: one box behind its glyphs.
+            // The selected part of this text: one box behind its glyphs. The first and the last such text, in or out
+            // of sight, are where the selection's handles go.
             const from = no > s0 ? 0 : b0 < len ? b0 : len, to = no === s1 && b1 < len ? b1 : len;
+            at.mi(f, b, tOff, from, nf, no + 14); at.mi(f, b, tOff, to, nf, no + 15);
             if (to > from && qO < maxQ) {
-              at.mi(f, b, tOff, from, nf, no + 14); at.mi(f, b, tOff, to, nf, no + 15);
               qf[qO + 3] = lf; qf[qO + 2] = nf[no + 15]! - nf[no + 14]!; qf[qO + 1] = top; qf[qO] = tx + nf[no + 14]!;
               qi[qO + 7] = clip << 1; qi[qO + 6] = 8; qi[qO + 5] = 0; qi[qO + 4] = fade(this.co[0]!, al); qO += 8;
             }
+            if (!h0 || no < h0) { h0 = no; c0 = hitCount; } if (no > h1) { h1 = no; c1 = hitCount; }
           }
+          if (tx + nf[no + 7]! + lf < cx || tx - lf > cx + cl[cp + 2]! || top + lf * 2 < cy || top - lf > cy + cl[cp + 3]!) continue;
           // Glyph y is snapped to whole device pixels.
           const tag = QUAD_GLYPH | (clip << 1), ly = top * dpr, lyC = (ly >= 0 ? (ly + .5) | 0 : Math.round(ly) | 0) * inv;
           hb[4] = tx * dpr; hb[5] = lyC; hb[6] = color; qO = this.E(b, tOff, tEnd, f, tag, qO);
@@ -1258,7 +1317,30 @@ export class Ui {
       qf[qO + 3] = hb[3]! - hb[1]! + 4; qf[qO + 2] = hb[2]! - hb[0]! + 4; qf[qO + 1] = hb[1]! - 2; qf[qO] = hb[0]! - 2;
       qi[qO + 7] = 0; qi[qO + 6] = ((sI[((ni[ring]! >>> 4) & 0xffff0) + 6]! & 0xffff) + 8) | 0x80000; qi[qO + 5] = this.co[1]!; qi[qO + 4] = 0; qO += 8;
     }
-    this.Q = qO >>> 3; this.C = hitCount; this.K = clipCount; this.an = an;
+    // The selection's handles (th): at each end that shows, a stem beside the text and a knob to drag it by, above the
+    // first character and below the last, over everything. Not where a hit box drawn after the text covers that end.
+    this.C = hitCount; hb[24] = hb[27] = 0;
+    if (this.th && h1 && (s0 !== s1 || b0 !== b1)) for (let k = 0; k < 2; k++) {
+      const no = k ? h1 : h0, o = 22 + k * 3, cp = (ni[no]! >>> 24) << 2, lf = lh[(sI[((ni[no]! >>> 4) & 0xffff0) + 5]! >>> 4) & 255]!;
+      const x = hb[o] = hb[17] = nf[no + 12]! + nf[no + 14 + k]!, top = hb[o + 1] = nf[no + 9]! + (nf[no + 11]! - lf) * .5, mid = hb[18] = top + lf * .5;
+      hb[o + 2] = this.hx() >= (k ? c1 : c0) ? -1 : x > cl[cp]! - 1 && x < cl[cp]! + cl[cp + 2]! + 1 && mid > cl[cp + 1]! && mid < cl[cp + 1]! + cl[cp + 3]! ? lf : 0;
+      if (hb[o + 2]! > 0 && qO + 8 < maxQ) {
+        qf[qO + 3] = lf; qf[qO + 2] = 2; qf[qO + 1] = top; qf[qO] = x - 1; qi[qO + 7] = qi[qO + 6] = qi[qO + 5] = 0; qi[qO + 4] = this.co[2]!;
+        qf[qO + 11] = qf[qO + 10] = 12; qf[qO + 9] = k ? top + lf - 1 : top - 11; qf[qO + 8] = x - 6; qi[qO + 15] = qi[qO + 13] = 0; qi[qO + 14] = 24; qi[qO + 12] = this.co[2]!; qO += 16;
+      }
+    }
+    // What was scrolled last shows where it is for a second: a thumb along its far edge, as long as the part in
+    // view is of the whole, fading at the end. Over everything, like a page's own.
+    const sw = this.sw, age = sw ? hb[7]! - (hb[30]! < 0 ? hb[30] = hb[7]! : hb[30]!) : 1e3, tc = this.co[3]!;
+    if (age >= 1e3 || !tc) this.sw = null;
+    else if (age < 700) { if (!hb[16] || hb[30]! + 700 < hb[16]!) hb[16] = hb[30]! + 700; } else this.A = 1;
+    for (let i = this.sc; this.sw && i--; ) if (this.ss[i] === sw && this.sm[i]! > 0 && qO < maxQ) {
+      const p = this.sn[i]!, k = 9 - (ni[p]! & 7), r = this.sr[i]!, max = this.sm[i]!, L = nf[p + k + 2]! - 4, vis = r ? (L + 4) / (nf[r + k + 2]! || WHEEL_PX_PER_ROW) : L + 4;
+      const part = L * vis / (max + vis), len = part < 24 ? 24 : part, at = sw![0]! < max ? sw![0]! / max : 1;
+      qf[qO + k - 8] = nf[p + k]! + 2 + (L - len) * at; qf[qO + k - 6] = len; qf[qO + 9 - k] = nf[p + 17 - k]! + nf[p + 19 - k]! - 5; qf[qO + 11 - k] = 3;
+      qi[qO + 7] = qi[qO + 5] = 0; qi[qO + 6] = 6; qi[qO + 4] = (tc & ~255) | ((tc & 255) * (age < 700 ? 1 : (1e3 - age) / 300)); qO += 8;
+    }
+    this.Q = qO >>> 3; this.K = clipCount; this.an = an;
   }
 }
 

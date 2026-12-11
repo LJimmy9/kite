@@ -755,6 +755,15 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   assert.equal(u.wheel(vx + 10, vy + 10, 1e6), true); assert.equal(slot[0], 200, "stops at the overflow (300 - 100)");
   assert.equal(u.wheel(vx + 10, vy + 10, 30), false, "at the end, movement falls through");
   rows = 5; u.frame(800, 600, 1, drawScroller); assert.equal(slot[0], 50, "less content clamps the slot");
+  // What was scrolled shows where it is for a second: a thumb along the far edge, as long as the view is of the
+  // whole (100 px of 300, less 2 px at each end), fading at the end; with `scrollbar: 0`, none.
+  const last = (n: number): number[] => { const f = new Float32Array(u[UI_INTERNAL].quadBuffer, 0, n * QUAD_FLOATS), i = new Uint32Array(f.buffer, 0, f.length); return [...f.subarray(-8, -4), i.at(-4)! & 255]; };
+  rows = 10; slot[0] = 0; const bare = u.frame(800, 600, 1, drawScroller, 5000);
+  u.wheel(vx + 10, vy + 10, 100); assert.equal(u.frame(800, 600, 1, drawScroller, 6000), bare + 1, "one quad more"); assert.deepEqual(last(bare + 1), [vx + 95, vy + 34, 3, 32, 0x99]);
+  assert.equal(u.animating, false, "nothing moves until it fades"); assert.equal(u.frame(800, 600, 1, drawScroller, 6850), bare + 1); assert.deepEqual(last(bare + 1), [vx + 95, vy + 34, 3, 32, 0x4c]);
+  assert.equal(u.animating, true); assert.equal(u.frame(800, 600, 1, drawScroller, 7000), bare, "gone after a second"); assert.equal(u.animating, false);
+  const uBare = new Ui({ fonts: [{ family: "sans-serif", size: 10 }], scrollbar: 0 }), drawn = uBare.frame(800, 600, 1, drawScroller, 1);
+  uBare.wheel(vx + 10, vy + 10, 50); assert.equal(uBare.frame(800, 600, 1, drawScroller, 2), drawn);
 
   // Characters without a glyph are added on first use; draw runs again so its measure() calls see them.
   const T_ACCENT = utf8("café ★"), uChars = new Ui({ fonts: [{ family: "sans-serif", size: 10 }] });
@@ -1098,15 +1107,16 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
 // page starts at (0, 0): "hello brave world " is at x 10…118, y 10…23, character i from 10 + 6 i.
 {
   const u = new Ui({ fonts: [{ family: "sans-serif", size: 10 }], rootStyle: style() }), inner = u[UI_INTERNAL];
-  const S = styles({ page: { w: 400, pad: 10, gap: 4 }, row: { gap: 10 }, cell: { w: 80 }, icon: { select: false }, link: { w: 200, h: 20 }, btn: { w: 80, h: 20 } });
+  const S = styles({ page: { w: 400, pad: 10, gap: 4 }, row: { gap: 10 }, cell: { w: 80 }, icon: { select: false }, link: { w: 200, h: 20 }, btn: { w: 80, h: 20 }, scrim: { w: 400, h: 40 } });
   const T_ONE = utf8("hello brave world "), T_TWO = utf8("second line"), T_ADA = utf8("Ada"), T_CITY = utf8("London"), T_ICON = utf8("*");
-  let clicks = 0, inDraw: string | null = null;
+  let clicks = 0, inDraw: string | null = null, nudge = 0, scrim = false;
   const drawText = (ui: Ui): void => {
-    ui.col(S.page); if (inDraw === "") inDraw = ui.selectedText();                        // as a Copy button drawn first would read it
+    ui.col(S.page); ui.shift(nudge, 0); if (inDraw === "") inDraw = ui.selectedText();    // as a Copy button drawn first would read it
     ui.text(T_ONE); ui.text(T_TWO);                                                       // y 10 and 27
     ui.row(S.row); ui.text(T_ADA, S.cell); ui.text(T_CITY, S.cell); ui.text(T_ICON, S.icon); ui.end();   // y 44; x 10, 100, 190
     if (ui.row(S.link, 5)) clicks++; ui.text(T_TWO); ui.end();                            // y 61, 20 tall
     ui.button(6, T_ADA, S.btn);                                                           // y 85
+    if (scrim) { ui.row(S.scrim, 7); ui.place(0, 0); ui.end(); }                          // over the first two lines
     ui.end();
   };
   const frame = (): number => u.frame(800, 600, 1, drawText);
@@ -1129,11 +1139,24 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   click(47, 15); assert.equal(inner.su(1), true); assert.equal(u.selectedText(), "brave");
   click(47, 15); inner.su(2); assert.equal(u.selectedText(), "hello brave world ");
   click(300, 15); assert.equal(inner.su(1), false, "a double click beside the text selects nothing");
+  // A double click's press selects the word at once; its release keeps it; held and dragged it grows by words on
+  // either side of that one, a triple click's by whole texts, and so does what a finger rested on.
+  const press = (unit: number): string => { click(47, 15); u.pointer(47, 15, true); u.hitTest(47, 15); inner.su(unit); return u.selectedText(); };
+  const to = (x: number, y: number): string => { u.pointer(x, y, true); return u.selectedText(); };
+  assert.equal(press(1), "brave"); u.pointer(47, 15, false); assert.equal(u.selectedText(), "brave", "the release keeps the word");
+  assert.deepEqual([press(1), to(90, 15), to(20, 15), to(30, 33)], ["brave", "brave world", "hello brave", "brave world second"]);
+  u.pointer(30, 33, false); assert.equal(u.selectedText(), "brave world second");
+  assert.deepEqual([press(2), to(30, 33)], ["hello brave world ", "hello brave world second line"]); u.pointer(30, 33, false);
+  click(300, 80); u.pointer(47, 15, true); inner.lf(true); assert.deepEqual([u.selectedText(), to(20, 15), to(90, 15)], ["brave", "hello brave", "brave world"]); u.pointer(90, 15, false);
   click(47, 15); inner.su(1); u.pointer(53, 33, true, true); u.pointer(53, 33, false);
   assert.equal(u.selectedText(), "brave world second ", "Shift and a press extend the selection to there");
-  // What lets go of it: a press on nothing. A button doesn't (so one can copy), and its label is never selected.
+  // What lets go of it: a click on nothing or on text, at the release. A press that is taken away (a finger's, to
+  // scroll) doesn't, nor does a button (so one can copy), and a button's label is never selected.
   u.pointer(40, 95, true); u.pointer(40, 95, false); frame(); assert.equal(u.selectedText(), "brave world second ");
-  assert.equal(u.pointer(300, 300, true), true); u.pointer(300, 300, false); assert.equal(u.hasSelection, false, "a press on nothing deselects");
+  u.pointer(300, 300, true); u.pointer(-1, -1, false); u.pointer(47, 33, true); u.pointer(-1, -1, false);
+  assert.equal(u.selectedText(), "brave world second ", "a press taken away, on nothing or on text, keeps it");
+  u.pointer(300, 300, true); assert.equal(u.hasSelection, true); assert.equal(u.pointer(300, 300, false), true); assert.equal(u.hasSelection, false, "a click on nothing deselects");
+  drag(47, 15, 75, 15); u.pointer(53, 33, true); assert.equal(u.selectedText(), "brave"); u.pointer(53, 33, false); assert.equal(u.hasSelection, false, "and so does one on text");
   // Text in something clickable: a tap clicks, a drag selects and doesn't click.
   frame(); u.pointer(20, 70, true); u.pointer(20, 70, false); frame(); assert.deepEqual([clicks, u.hasSelection], [1, false]);
   drag(20, 70, 52, 70); assert.deepEqual([clicks, u.selectedText()], [1, "cond "]);
@@ -1141,15 +1164,44 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   u.selectAll(); frame(); assert.equal(u.selectedText(), "hello brave world second line\nAda\tLondon\nsecond line");
   u.deselect(); assert.equal(u.selectedText(), "");
   // A finger: the press asks its host for a rest of 450 ms (so a swipe can scroll), which selects the word under it.
-  u.pointer(47, 15, true); assert.deepEqual([inner.dh & 0xffff, inner.dh & 0x40000], [450, 0x40000]);
-  assert.equal(inner.lf(true), true); assert.equal(u.selectedText(), "brave"); u.pointer(111, 15, true); u.pointer(-1, -1, false);
+  u.pointer(47, 15, true); assert.deepEqual([inner.dh & 0xffff, inner.dh & 0x40000], [450, 0x40000]); frame();   // frames go by while it rests
+  assert.equal(inner.lf(true), true); assert.equal(u.selectedText(), "brave"); frame(); assert.equal(inner.h(), false); assert.equal(u.selectedText(), "brave", "the finger still, the word stays");
+  u.pointer(111, 15, true); u.pointer(-1, -1, false);
   assert.equal(u.selectedText(), "brave world", "and moving on extends it");
   u.pointer(47, 15, false); assert.equal(inner.ot(), true, "the pointer is over text"); u.pointer(300, 300, false); assert.equal(inner.ot(), false);
+  // Under a finger (th) the selection has a handle at each end: a stem and a knob, above "b" and below "d".
+  const B = inner.B, bare = frame(); inner.th = 1; const withHandles = frame(), hq = new Float32Array(inner.quadBuffer, 0, withHandles * QUAD_FLOATS);
+  assert.equal(withHandles, bare + 4, "two quads each, drawn last"); assert.deepEqual([...B.subarray(22, 28)], [46, 10, 13, 112, 10, 13]);
+  assert.deepEqual([...hq.subarray(-32, -28), ...hq.subarray(-24, -20), ...hq.subarray(-8, -4)], [45, 10, 2, 13, 40, -1, 12, 12, 106, 22, 12, 12]);
+  // The knob of the last one, dragged down a line: that end follows, as far from the finger as it was, and the first stays.
+  assert.equal(u.pointer(114, 30, true), true); u.pointer(78, 47, true); assert.equal(u.selectedText(), "brave world second line", "to the end of the next line");
+  u.pointer(78, 47, false); frame(); assert.deepEqual([...B.subarray(25, 28)], [76, 27, 13]);
+  // The first one, dragged past the last: the ends change places.
+  u.pointer(46, 5, true); u.pointer(100, 39, true); u.pointer(100, 39, false); frame(); assert.equal(u.selectedText(), "Ada", "from the end of the second line to the cell under the finger");
+  u.selectAll(); frame(); assert.deepEqual([B[22], B[23], B[24], B[27]], [10, 10, 13, 13], "all selected, they are at the first and the last text");
+  scrim = true; frame(); assert.deepEqual([B[24], B[27]], [-1, 13], "under something drawn later that takes presses, a handle is neither drawn nor there to press");
+  scrim = false; inner.th = 0; assert.equal(frame(), bare + 4, "a mouse's selection has none (here: four more texts selected)"); assert.equal(B[24], 0);
+  // While a drag is held, the far end is whatever is under the pointer: also after a frame scrolled other text there.
+  u.pointer(47, 15, true); u.pointer(75, 15, true); nudge = -12; frame(); assert.equal(u.selectedText(), "brave");
+  assert.equal(inner.h(), true, "the host looks again after each frame"); assert.equal(u.selectedText(), "brave w"); assert.equal(inner.h(), false, "once");
+  u.pointer(75, 15, false); nudge = 0; frame();
+  // Text under something drawn later that takes presses (a sheet's scrim) is not selected through it: not by a drag
+  // that begins on it, nor by one that reaches it from the text below, and the pointer is not over text there.
+  u.deselect(); scrim = true; frame(); drag(47, 15, 111, 15); assert.equal(u.hasSelection, false, "a drag on what covers text selects none of it");
+  u.pointer(47, 15, false); assert.equal(inner.ot(), false); drag(119, 50, 47, 15); assert.equal(u.selectedText(), "Lon", "nor does one that comes from below");
+  scrim = false; frame(); drag(47, 15, 111, 15);
   // Fixed-width text half scrolled out of a clip is still drawn (its width used to be left unset, and it was culled).
   const S_VIEW = style({ w: 100, h: 20, clip: true }), S_WORD = style({ w: 60 }), T_WORD = utf8("abcdefghij");
   assert.equal(u.frame(800, 600, 1, (ui) => { ui.row(S_VIEW); ui.scroll(30); ui.text(T_WORD, S_WORD); ui.text(T_WORD, S_WORD); ui.end(); }), 20);
   assert.equal(u.hasSelection, false, "and a frame that draws other text where the selection was lets it go");
-  console.log("PASS @kite/gpu selectable text: drag, words, Shift, select all, what deselects, clickable rows, select: false");
+  // A word is what a browser takes for one: a number with its separators, a word with its apostrophe, no quotes.
+  const T_NUM = utf8("paid $178,648.50 at 4:18, it's 'so'"), wordAt = (i: number): string => { click(i * 6 + 3, 6); inner.su(1); return u.selectedText(); };
+  u.frame(800, 600, 1, (ui) => { ui.text(T_NUM); });
+  assert.deepEqual([7, 13, 20, 22, 27, 32].map(wordAt), ["178,648.50", "178,648.50", "4", "18", "it's", "so"]);
+  const T_SYM = utf8("−20% “so” it’s a—b · café 東京、大阪 ok😀");
+  u.frame(800, 600, 1, (ui) => { ui.text(T_SYM); });
+  assert.deepEqual([1, 6, 11, 15, 17, 23, 26, 30, 33].map(wordAt), ["20", "so", "it’s", "a", "b", "café", "東京", "大阪", "ok"]);
+  console.log("PASS @kite/gpu selectable text: drag, words, Shift, select all, what deselects, clickable rows, select: false, a finger's handles");
 
   frame(); u.selectAll();
   let step = 0;

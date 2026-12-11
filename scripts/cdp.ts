@@ -104,9 +104,9 @@ export async function screenshot(page: Cdp, file: string): Promise<void> {
   writeFileSync(file, Buffer.from(data, "base64"));
 }
 
-/** Moves, presses or releases the mouse at CSS pixel (x, y). */
-export function mouse(page: Cdp, type: "mouseMoved" | "mousePressed" | "mouseReleased", x: number, y: number, held = type === "mouseMoved" ? 0 : 1): Promise<Json> {
-  return page.send("Input.dispatchMouseEvent", { type, x, y, button: type === "mouseMoved" && !held ? "none" : "left", buttons: type === "mouseReleased" ? 0 : held, clickCount: type === "mouseMoved" ? 0 : 1 });
+/** Moves, presses or releases the mouse at CSS pixel (x, y); `count` 2 is a double click's press or release. */
+export function mouse(page: Cdp, type: "mouseMoved" | "mousePressed" | "mouseReleased", x: number, y: number, held = type === "mouseMoved" ? 0 : 1, count = 1): Promise<Json> {
+  return page.send("Input.dispatchMouseEvent", { type, x, y, button: type === "mouseMoved" && !held ? "none" : "left", buttons: type === "mouseReleased" ? 0 : held, clickCount: type === "mouseMoved" ? 0 : count });
 }
 export async function click(page: Cdp, x: number, y: number): Promise<void> {
   await mouse(page, "mouseMoved", x, y); await mouse(page, "mousePressed", x, y); await mouse(page, "mouseReleased", x, y);
