@@ -1,0 +1,22 @@
+{
+  "name": "@kite/compile",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./vite": "./src/vite.ts",
+    "./runtime": "./src/runtime.ts",
+    "./jsx": { "types": "./src/jsx.d.ts" }
+  },
+  "dependencies": {
+    "@kite/gpu": "*",
+    "@kite/mem": "*",
+    "@typescript/typescript6": "^6.0.2"
+  },
+  "scripts": {
+    "test:alloc": "node --expose-gc scripts/test-compile.ts",
+    "typecheck": "tsc --noEmit --target ES2024 --module NodeNext --moduleResolution NodeNext --lib ES2024,DOM --strict --noUncheckedIndexedAccess --allowImportingTsExtensions --erasableSyntaxOnly --verbatimModuleSyntax --skipLibCheck --types node src/colors.ts src/css.ts src/ids.ts src/transform.ts src/compiler.ts src/vite.ts src/runtime.ts src/index.ts scripts/test-compile.ts"
+  }
+}

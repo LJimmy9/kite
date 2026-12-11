@@ -1,0 +1,21 @@
+{
+  "name": "kite-monorepo",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "demo": "node --disable-warning=ExperimentalWarning scripts/build-demo.ts",
+    "typecheck": "npm run typecheck --workspaces && tsc --noEmit --target ES2024 --module NodeNext --moduleResolution NodeNext --lib ES2024,DOM --strict --noUncheckedIndexedAccess --allowImportingTsExtensions --erasableSyntaxOnly --verbatimModuleSyntax --skipLibCheck --types node demo/demo.ts demo/test-alloc.ts scripts/build-demo.ts scripts/cdp.ts scripts/check-demo.ts scripts/heap-profile.ts scripts/metrics.ts",
+    "test:alloc": "npm run test:alloc --workspaces && node --expose-gc demo/test-alloc.ts",
+    "metrics": "node scripts/metrics.ts",
+    "demo:check": "node scripts/check-demo.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^7.0.2",
+    "esbuild": "^0.25.12"
+  }
+}

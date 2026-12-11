@@ -1,0 +1,393 @@
+// Drives demo.html in headless Chrome over the DevTools Protocol and checks what a Node test can't see: that the
+// shaders compile on a real GPU, that animations run and then stop, that an idle page draws nothing, that
+// animating allocates nothing, and that on a phone-sized screen every gesture works under a finger.
+//
+//   npm run demo && npm run demo:check          (--shots <dir> keeps screenshots; --headed opens a window)
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { ID } from "../demo/demo.ts";
+import { captureConsole, click, evaluate, launchChrome, mouse, navigate, screenshot, sleep, wheel, type Cdp } from "./cdp.ts";
+
+const args = process.argv.slice(2), flag = (name: string): string | undefined => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1] ?? ""; };
+const file = join(import.meta.dirname, "../demo.html"), shots = flag("--shots");
+if (!existsSync(file)) { console.error("demo.html is missing: run `npm run demo` first"); process.exit(1); }
+
+let failed = 0;
+const check = (ok: boolean, what: string): void => { console.log(`${ok ? "PASS" : "FAIL"} ${what}`); if (!ok) failed++; };
+
+const browser = await launchChrome({ profileDir: join(tmpdir(), "kite-demo-chrome"), headless: flag("--headed") === undefined });
+const page: Cdp = browser.page;
+const js = <T>(expression: string): Promise<T> => evaluate<T>(page, expression);
+const rect = (id: number): Promise<number[] | null> => js(`(() => { const r = new Float32Array(4); return app.ui.hitRect(${id}, r) ? Array.from(r) : null; })()`);
+const middle = async (id: number): Promise<[number, number]> => {
+  const r = await rect(id);
+  if (!r) throw Error(`node ${id} is not on screen`);
+  return [r[0]! + r[2]! / 2, r[1]! + r[3]! / 2];
+};
+const frames = (): Promise<number> => js("frames");
+const shot = async (name: string): Promise<void> => { if (shots) await screenshot(page, join(shots, `${name}.png`)); };
+/** Waits until no frame has been drawn for `quiet` ms; returns how many were drawn and for how long. */
+async function settle(quiet = 400, limit = 15000): Promise<{ drawn: number; ms: number }> {
+  const start = Date.now(), first = await frames();
+  let last = first, since = start;
+  while (Date.now() - since < quiet) {
+    if (Date.now() - start > limit) throw Error("the page never stopped drawing");
+    await sleep(50);
+    const now = await frames();
+    if (now !== last) { last = now; since = Date.now(); }
+  }
+  return { drawn: last - first, ms: since - start };
+}
+const setViewport = (width: number, height: number, mobile = false, deviceScaleFactor = 2): Promise<unknown> =>
+  page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor, mobile });
+type Form = { name: string; plan: number; seats: number; yearly: boolean; agreed: boolean; menuOpen: boolean; focused: boolean };
+type State = { switches: number[]; days: number[]; year: number; pinned: number; sheetOpen: boolean; queue: number[]; scroll: number; particles: number; form: Form };
+const key = (name: string, code: number): Promise<unknown> => page.send("Input.dispatchKeyEvent", { type: "keyDown", key: name, code: name, windowsVirtualKeyCode: code });
+const state = (): Promise<State> => js<State>("peek()");
+const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
+const started = async (): Promise<void> => {
+  for (let i = 0; i < 50 && !(await js<boolean>("typeof app === 'object'")); i++) await sleep(100);
+  if (!(await js<boolean>("typeof app === 'object'"))) throw Error(`the demo did not start: ${await js<string>("document.body.innerText")}`);
+};
+/** Presses the mouse at one point, moves it to another, and lets go. */
+async function mouseSweep(from: [number, number], to: [number, number]): Promise<void> {
+  await mouse(page, "mouseMoved", ...from); await mouse(page, "mousePressed", ...from);
+  for (let i = 1; i <= 10; i++) { await mouse(page, "mouseMoved", from[0] + ((to[0] - from[0]) * i) / 10, from[1] + ((to[1] - from[1]) * i) / 10, 1); await sleep(16); }
+  await mouse(page, "mouseReleased", ...to);
+}
+
+try {
+  const consoleLines = captureConsole(page);
+  await page.send("Log.enable");
+  page.on("Log.entryAdded", (p) => { const e = p.entry as { level: string; text: string }; consoleLines.push(`[${e.level}] ${e.text}`); });
+  // Count and time the page's frames from outside it. (Not by wrapping app.ui.frame: a property added to the Ui
+  // changes its shape, V8 throws away the code it compiled for the old one, and the measurement is of that.)
+  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `self.frames = 0; self.timing = { n: 0, sum: 0, max: 0, late: 0, last: 0 }; {
+    const raf = requestAnimationFrame.bind(self), t = self.timing; let callback = null;
+    const run = (now) => { const t0 = performance.now(); callback(now); const ms = performance.now() - t0;
+      t.n++; t.sum += ms; if (ms > t.max) t.max = ms; if (now - t.last > 25 && now - t.last < 100) t.late++; t.last = now; };
+    self.requestAnimationFrame = (f) => { self.frames++; callback = f; return raf(run); }; }` });
+  await setViewport(1280, 820);
+  await navigate(page, pathToFileURL(file).href);
+  await started();
+  console.log(`Chrome ${(await page.send<{ product: string }>("Browser.getVersion")).product.split("/")[1]}, GPU: ${await js<string>("navigator.gpu.requestAdapter().then((a) => a.info.vendor + ' ' + a.info.architecture)")}`);
+
+  // 1. Loads, plays its entrance, and goes quiet.
+  const entrance = await settle();
+  await shot("1-loaded");
+  check(entrance.drawn > 20, `the cards animate in: ${entrance.drawn} frames over ${entrance.ms} ms`);
+  const idle0 = await frames(); await sleep(1000);
+  check((await frames()) === idle0, "idle: no frames drawn in 1 s");
+  let baseQuads = await js<number>("app.ui.quadCount");
+
+  // 2. A switch springs across and stops; moving the pointer over plain text draws nothing.
+  await click(page, ...(await middle(ID.toggle + 2)));
+  await sleep(80); await shot("2-toggle");
+  const toggled = await settle();
+  check(toggled.drawn > 10 && toggled.drawn < 400, `a switch animates for ${toggled.drawn} frames, then the page is idle again`);
+  await mouse(page, "mouseMoved", 40, 30); await sleep(200);   // off the switch: one frame, to drop its hover
+  const beforeMove = await frames();
+  for (let x = 60; x < 300; x += 20) await mouse(page, "mouseMoved", x, 30);
+  await sleep(200);
+  check((await frames()) === beforeMove, "moving the pointer over text draws nothing");
+  await sleep(2600); await settle();                           // the switch's own toast times out
+  check((await js<number>("app.ui.quadCount")) === baseQuads, "its toast came and went");
+
+  // 2b. Pressing one switch and dragging across the others sets them all to what the first became. Checkboxes too.
+  await mouseSweep(await middle(ID.toggle), await middle(ID.toggle + 2)); await sleep(100); await shot("2-swept");
+  check(same((await state()).switches, [1, 1, 1]), "a press dragged down the switches turns them all on");
+  await mouseSweep(await middle(ID.toggle + 2), await middle(ID.toggle));
+  check(same((await state()).switches, [0, 0, 0]), "and dragged back up, all off");
+  await mouseSweep(await middle(ID.day + 6), await middle(ID.day + 2));
+  check(same((await state()).days, [1, 1, 1, 1, 1, 1, 1]), "a press dragged across the days ticks the ones that were not");
+  await mouseSweep(await middle(ID.day + 5), await middle(ID.day + 6));
+  await click(page, ...(await middle(ID.toggle + 1))); await click(page, ...(await middle(ID.toggle + 2)));
+  const restored = await state();
+  check(same(restored.days, [1, 1, 1, 1, 1, 0, 0]) && same(restored.switches, [0, 1, 1]), "single clicks still flip one at a time");
+  await mouse(page, "mouseMoved", 40, 30); await sleep(2700); await settle();
+
+  // 2c. The form: a native input over its box, a select with a menu raised over the page, a slider, radios, a
+  //     checkbox, and a button that shakes what is missing.
+  const termsX = (await rect(ID.terms))![0]!;
+  await click(page, ...(await middle(ID.submit))); await sleep(50);
+  const shaken = (await rect(ID.terms))![0]!; await settle();
+  check(shaken !== termsX && (await rect(ID.terms))![0] === termsX && (await state()).particles === 0, "sent empty, the form shakes what is missing and sends nothing");
+  await click(page, ...(await middle(ID.name))); await sleep(150);
+  await page.send("Input.insertText", { text: "Ada Lovelace" }); await sleep(150);
+  const typing = (await state()).form;
+  check(typing.focused && typing.name === "Ada Lovelace" && (await js<string>("document.activeElement.tagName")) === "INPUT", "a click focuses the native input, and typing goes into it");
+  await click(page, ...(await middle(ID.plan))); await settle(); await shot("2-menu");
+  const opened = (await state()).form;
+  check(opened.menuOpen && !opened.focused && !!(await rect(ID.option + 2)), "clicking the select ends the typing and opens its menu over the page");
+  await key("ArrowDown", 40); await sleep(100);
+  const arrowed = (await state()).form.plan;
+  await key("Escape", 27); await settle();
+  check(arrowed === 2 && !(await state()).form.menuOpen && (await rect(ID.option)) === null, "the arrow keys move through it and Escape closes it");
+  await click(page, ...(await middle(ID.plan))); await settle(); await click(page, ...(await middle(ID.option + 1))); await settle();
+  check((await state()).form.plan === 1 && !(await state()).form.menuOpen, "clicking an option picks it");
+  await click(page, ...(await middle(ID.plan))); await settle(); await click(page, ...(await middle(ID.toggle))); await settle();
+  check(!(await state()).form.menuOpen && same((await state()).switches, [0, 1, 1]), "a click elsewhere closes the menu and presses nothing");
+  const rail = (await rect(ID.seats))!, railY = rail[1]! + 20;
+  await click(page, rail[0]! + rail[2]! * 0.75, railY); await settle();
+  const clicked = (await state()).form.seats;
+  await mouseSweep([rail[0]! + rail[2]! * 0.75, railY], [rail[0]! + rail[2]! * 0.25, railY]); await settle();
+  const scrubbed = (await state()).form.seats;
+  check(clicked > 13 && clicked < 17 && scrubbed > 4 && scrubbed < 7, `the slider takes a click (${clicked} of 20 seats) and a drag (${scrubbed})`);
+  await click(page, ...(await middle(ID.bill + 1))); await click(page, ...(await middle(ID.terms))); await settle();
+  await click(page, ...(await middle(ID.submit))); await sleep(200); await shot("2-form");
+  const sent = await state();
+  check(sent.form.yearly && sent.form.agreed && sent.particles === 140, "a radio, the checkbox, and the complete form goes through");
+  await mouse(page, "mouseMoved", 40, 30); await sleep(2700); await settle();
+  baseQuads = await js<number>("app.ui.quadCount");
+
+  // 3. A toast shows, the page sleeps until it is due, and it leaves without being asked.
+  await click(page, ...(await middle(ID.notify)));
+  await sleep(700); await shot("3-toast");
+  const shown = await frames(), withToast = await js<number>("app.ui.quadCount");
+  await sleep(1200);
+  check(withToast > baseQuads && (await frames()) === shown, "a toast is up, and nothing is drawn while it waits");
+  await sleep(1500); await settle();
+  check((await js<number>("app.ui.quadCount")) === baseQuads, "the toast timed out by itself (animate(ms) woke the page)");
+
+  // 4. Dragging a song two rows down reorders the queue; the others glide; dropping does not click.
+  const ys = async (): Promise<number[]> => Promise.all([0, 1, 2, 3, 4].map(async (i) => (await rect(ID.song + i))![1]!));
+  const before = await ys(), [sx, sy] = await middle(ID.song);
+  await mouse(page, "mouseMoved", sx, sy); await mouse(page, "mousePressed", sx, sy);
+  for (let i = 1; i <= 12; i++) { await mouse(page, "mouseMoved", sx, sy + i * 9, 1); await sleep(16); }
+  await shot("4-dragging");
+  const held = await ys();
+  await mouse(page, "mouseReleased", sx, sy + 108); await settle();
+  const after = await ys();
+  await shot("4-dropped");
+  check(Math.abs(held[0]! - before[0]! - 108) < 2, "the dragged row follows the pointer");
+  check(after[1] === before[0] && after[2] === before[1] && after[0] === before[2], "dropped two rows down: the rows between moved up one");
+  check(after[3] === before[3] && after[4] === before[4], "the rows below stayed put");
+
+  // 5. Switching the year re-targets twelve bar springs and the total.
+  await click(page, ...(await middle(ID.seg)));
+  await sleep(120); await shot("5-year");
+  const year = await settle();
+  check((await state()).year === 0 && year.drawn > 20, `the bars spring to the new year (${year.drawn} frames)`);
+  await click(page, ...(await middle(ID.bar + 4))); await settle(); await shot("5-pinned");
+  check((await state()).pinned === 4, "clicking a month pins it");
+  await click(page, ...(await middle(ID.bar + 4))); await mouse(page, "mouseMoved", 40, 30); await settle();
+  check((await state()).pinned === -1, "and clicking it again lets it go");
+
+  // 6. Confetti: 140 sprites per click, gone within two seconds, then idle.
+  const [cx, cy] = await middle(ID.stage);
+  await click(page, cx, cy); await click(page, cx - 120, cy + 30);
+  await sleep(250); await shot("6-confetti");
+  const busyQuads = await js<number>("app.ui.quadCount"), confetti = await settle();
+  check(busyQuads >= baseQuads + 250, `two bursts draw ${busyQuads - baseQuads} more quads`);
+  check((await js<number>("app.ui.quadCount")) === baseQuads, `and are gone ${confetti.ms} ms later`);
+
+  // 7. The sheet rises over a scrim that takes the clicks; clicking the scrim closes it.
+  await click(page, ...(await middle(ID.about))); await settle();
+  await shot("7-sheet");
+  const sheet = await rect(ID.sheet), [tx, ty] = await middle(ID.toggle);
+  check(!!sheet && sheet[3]! >= 200, "the sheet is up");
+  check((await js<number>(`app.ui.hitTest(${tx}, ${ty})`)) === ID.scrim, "the scrim covers the page");
+  await click(page, tx, ty); await settle();
+  check((await rect(ID.sheet)) === null && (await rect(ID.scrim)) === null, "clicking the scrim closes the sheet, and both are gone");
+
+  // 8. Frame cost and allocations while everything moves. V8 compiles a function properly only once it has run
+  //    for a while, and until then every fraction it computes is allocated: so first ten seconds of bursts and
+  //    year changes, and then the measurement, with no input: slow motion stretches two bursts and a year
+  //    change over several seconds, with the pointer resting on a button so hover colours are in play too.
+  for (let i = 0; i < 24; i++) { await click(page, cx + (i % 5) * 30 - 60, cy + (i % 3) * 20); if (i % 4 === 0) await click(page, ...(await middle(ID.seg + (i >> 2) % 3))); await sleep(400); }
+  await click(page, ...(await middle(ID.toggle))); await click(page, cx, cy); await click(page, cx + 80, cy - 20); await click(page, ...(await middle(ID.seg + 2)));
+  await mouse(page, "mouseMoved", ...(await middle(ID.about)));
+  await sleep(4000);
+  await js("Object.assign(timing, { n: 0, sum: 0, max: 0, late: 0 })");
+  await page.send("HeapProfiler.enable"); await page.send("HeapProfiler.collectGarbage");
+  const heap0 = (await page.send<{ usedSize: number }>("Runtime.getHeapUsage")).usedSize;
+  await page.send("HeapProfiler.startSampling", { samplingInterval: 128, includeObjectsCollectedByMajorGC: true, includeObjectsCollectedByMinorGC: true });
+  await sleep(3500);
+  type Node = { callFrame: { functionName: string; url: string; lineNumber: number }; selfSize: number; children: Node[] };
+  const { profile } = await page.send<{ profile: { head: Node } }>("HeapProfiler.stopSampling");
+  const timing = await js<{ n: number; sum: number; max: number; late: number }>("timing");
+  await page.send("HeapProfiler.collectGarbage");
+  const heap1 = (await page.send<{ usedSize: number }>("Runtime.getHeapUsage")).usedSize;
+  // Where the bytes came from: the page's own code (the Ui and the demo) apart from what the browser allocates for
+  // each frame (WebGPU's texture view, encoder, pass and command buffer; the clock's numbers).
+  const sites = new Map<string, number>();
+  let sampled = 0, ours = 0;
+  (function walk(n: Node): void {
+    if (n.selfSize) {
+      const { functionName: fn, url, lineNumber } = n.callFrame, own = url.endsWith("demo.html") && fn !== "render";
+      const key = `${fn || "(anonymous)"} ${own ? `demo.html:${lineNumber + 1}` : "(browser, WebGPU)"}`;
+      sites.set(key, (sites.get(key) ?? 0) + n.selfSize); sampled += n.selfSize; if (own) ours += n.selfSize;
+    }
+    n.children.forEach(walk);
+  })(profile.head);
+  console.log(`  ${timing.n} frames in 3.5 s with ${await js<number>("app.ui.quadCount")} quads: ${(timing.sum / timing.n).toFixed(3)} ms of CPU each for draw, layout and submit (max ${timing.max.toFixed(2)} ms), ${timing.late} late`);
+  console.log(`  heap ${(heap0 / 1024).toFixed(0)} kB → ${(heap1 / 1024).toFixed(0)} kB; sampled allocations ${(sampled / timing.n).toFixed(1)} B/frame, of which the Ui and the demo ${(ours / timing.n).toFixed(1)} B/frame`);
+  for (const [site, bytes] of [...sites].sort((a, b) => b[1] - a[1]).slice(0, 6)) console.log(`    ${(bytes / timing.n).toFixed(1).padStart(7)} B/frame  ${site}`);
+  check(timing.n > 180 && timing.n < 230 && timing.late <= 4, `one frame per display refresh while animating (${timing.n} frames in 3.5 s)`);
+  check(timing.sum / timing.n < 2, "a frame costs under 2 ms of CPU");
+  // What is left: two clock readings a frame, and the odd number boxed by code V8 hasn't fully compiled yet.
+  check(ours / timing.n < 128, "the Ui and the demo allocate next to nothing while animating");
+  check(sampled / timing.n < 512 && heap1 - heap0 < 65536, "and the heap does not grow");
+  await click(page, ...(await middle(ID.toggle))); await settle();
+
+  // 9. A narrow window stacks the cards in one scrolling column.
+  await setViewport(420, 760); await settle();
+  const top0 = (await rect(ID.toggle))![1]!;
+  await wheel(page, 200, 400, 300); await settle();
+  await shot("9-narrow");
+  const moved = await rect(ID.song + 1);
+  check(!!moved && (await rect(ID.toggle)) === null || (await rect(ID.toggle))![1]! < top0, "narrow: one column, and the wheel scrolls it");
+
+  // 10. A phone: 390 × 844 at 3×, touch only, loaded afresh as a phone would load it.
+  const PW = 390, PH = 844;
+  await setViewport(PW, PH, true, 3);
+  await page.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+  await navigate(page, pathToFileURL(file).href);
+  await started(); await settle();
+  await shot("10-phone");
+  const touch = (type: string, x: number, y: number): Promise<unknown> => page.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
+  const tap = async (id: number): Promise<void> => { const [x, y] = await middle(id); await touch("touchStart", x, y); await sleep(40); await touch("touchEnd", x, y); };
+  /** A finger lands, rests `hold` ms, moves to `to`, rests `pause` ms (50 or more: no fling) and, unless `keep`, lifts. */
+  async function swipe(from: [number, number], to: [number, number], hold = 0, pause = 0, keep = false): Promise<void> {
+    await touch("touchStart", ...from); await sleep(hold);
+    for (let i = 1; i <= 10; i++) { await touch("touchMove", from[0] + ((to[0] - from[0]) * i) / 10, from[1] + ((to[1] - from[1]) * i) / 10); await sleep(16); }
+    await sleep(pause); if (!keep) await touch("touchEnd", ...to);
+  }
+  /** Scrolls the page with slow swipes until the middle of node `id` is well inside the screen. */
+  async function bring(id: number): Promise<void> {
+    for (let i = 0; i < 12; i++) {
+      const r = await rect(id), at = r ? r[1]! + r[3]! / 2 : PH;
+      if (at > 90 && at < PH - 90) return;
+      await swipe([PW - 8, 500], [PW - 8, at <= 90 ? 700 : 300], 0, 120); await settle(200);
+    }
+    throw Error(`node ${id} never scrolled into view`);
+  }
+  /** Scrolls back to the top of the page. */
+  async function toTop(): Promise<void> { for (let i = 0; i < 12 && (await state()).scroll > 0; i++) { await swipe([PW - 8, 250], [PW - 8, 750]); await settle(200); } }
+  const fits = async (ids: number[], minHeight: number): Promise<boolean> => (await Promise.all(ids.map(rect))).every((r) => !!r && r[0]! >= 0 && r[0]! + r[2]! <= PW && r[3]! >= minHeight);
+  const few = (first: number, n: number): number[] => Array.from({ length: n }, (_, i) => first + i);
+
+  check(await js<boolean>("matchMedia('(pointer: coarse)').matches") && (await rect(ID.name))![1]! > (await rect(ID.about))![1]!, "phone: one column, read as a touch screen");
+  check(await fits([...few(ID.toggle, 3), ...few(ID.day, 7), ID.notify, ID.about, ID.name, ID.plan], 40), "everything to press is on screen and at least 40 px tall");
+
+  // Switches and checkboxes: a tap flips one. A sweep sets the rest to match: at once when it starts sideways
+  // (that can't be a scroll), after a rest when it starts up or down. A plain swipe up or down scrolls the page.
+  await tap(ID.toggle); await settle();
+  check(same((await state()).switches, [1, 1, 0]), "touch: a tap flips a switch");
+  await swipe(await middle(ID.toggle), await middle(ID.toggle + 2), 350, 0, true);
+  await shot("10-sweeping");
+  const midSweep = await state();
+  await touch("touchEnd", 0, 0); await settle();
+  check(same(midSweep.switches, [0, 0, 0]) && same((await state()).switches, [0, 0, 0]), "touch: resting on a switch, then sweeping down, sets all three");
+  const [ax, ay] = await middle(ID.toggle), by = (await middle(ID.toggle + 2))[1];
+  await touch("touchStart", ax, ay);
+  for (let i = 1; i <= 5; i++) { await touch("touchMove", ax + i * 6, ay); await sleep(16); }
+  for (let i = 1; i <= 8; i++) { await touch("touchMove", ax + 30, ay + ((by - ay) * i) / 8); await sleep(16); }
+  await touch("touchEnd", 0, 0); await settle();
+  check(same((await state()).switches, [1, 1, 1]), "touch: sliding a switch sideways and on down the others sets all three, with no wait");
+  await swipe(await middle(ID.day + 6), await middle(ID.day + 3));
+  check(same((await state()).days, [1, 1, 1, 1, 1, 1, 1]), "touch: a swipe across the checkboxes ticks them at once");
+  await swipe(await middle(ID.day + 6), await middle(ID.day + 5)); await tap(ID.toggle); await tap(ID.toggle + 2); await settle();
+  const y0 = (await state()).scroll;
+  await swipe(await middle(ID.toggle + 2), await middle(ID.toggle), 0, 120); await settle();
+  await swipe(await middle(ID.day + 1), [(await middle(ID.day + 1))[0], 100], 0, 120); await settle();
+  const swiped = await state();
+  check(same(swiped.switches, [0, 1, 0]) && same(swiped.days, [1, 1, 1, 1, 1, 0, 0]) && swiped.scroll > y0 + 100, `touch: a swipe that starts on a switch or a checkbox scrolls the page (${swiped.scroll} px) and flips nothing`);
+
+  // The form.
+  await toTop(); await bring(ID.plan);
+  check(await fits([ID.name, ID.plan, ID.seats, ...few(ID.bill, 2), ID.terms], 40), "the form's fields are on screen and at least 40 px tall");
+  await tap(ID.name); await sleep(200); await page.send("Input.insertText", { text: "Grace" }); await sleep(150);
+  const typed = (await state()).form;
+  await tap(ID.terms); await settle();
+  const left = (await state()).form;
+  check(typed.focused && typed.name === "Grace" && !left.focused && left.agreed, "touch: a tap gives the name field the keyboard; a tap elsewhere takes it away, and still counts");
+  const s0 = (await state()).scroll, [nx, ny] = await middle(ID.name);
+  await swipe([nx, ny], [nx, ny - 150], 0, 120); await settle();
+  check((await state()).scroll > s0 + 100 && !(await state()).form.focused, "touch: a swipe that starts on the name field scrolls the page");
+  await bring(ID.plan); await tap(ID.plan); await settle(); await shot("10-menu");
+  const optionBox = await rect(ID.option + 2);
+  await tap(ID.option + 2); await settle();
+  check(!!optionBox && optionBox[3]! >= 40 && optionBox[0]! + optionBox[2]! <= PW && (await state()).form.plan === 2 && !(await state()).form.menuOpen, "touch: the select opens a menu of 40 px rows on screen, and a tap picks one");
+  const track = (await rect(ID.seats))!, trackY = track[1]! + 20, s1 = (await state()).scroll;
+  await swipe([track[0]! + track[2]! * 0.25, trackY], [track[0]! + track[2]! * 0.75, trackY]); await settle();
+  const slid = (await state()).form.seats;
+  await swipe([track[0]! + track[2]! * 0.5, trackY], [track[0]! + track[2]! * 0.5, trackY - 150], 0, 120); await settle();
+  check(slid > 13 && slid < 17 && (await state()).form.seats === slid && (await state()).scroll > s1 + 100, `touch: the slider follows a sideways swipe at once (${slid} seats), and a swipe up from it scrolls`);
+  await bring(ID.submit); await tap(ID.bill + 1); await tap(ID.submit); await sleep(200); await shot("10-form");
+  check((await state()).form.yearly && (await state()).particles === 140, "touch: a radio, and the finished form goes through");
+  await sleep(2700); await settle();
+
+  // The queue: the grip drags a song at once. Anywhere else on it, rest to lift it, then drag; a swipe scrolls
+  // instead, and a fast one flings.
+  await bring(ID.song + 4);
+  const [qx, qy] = await middle(ID.song), lifted0 = (await state()).scroll;
+  await swipe([qx, qy], [qx, qy + 100], 300, 0, true);
+  await shot("10-lifted");
+  const liftedAt = (await rect(ID.song))![1]!;
+  await touch("touchEnd", 0, 0); await settle();
+  const dropped = await state();
+  check(Math.abs(liftedAt - (qy - 23 + 100)) < 3, "touch: a song that is held lifts and follows the finger");
+  check(same(dropped.queue, [1, 2, 0, 3, 4]) && dropped.scroll === lifted0, "dropped two rows down, with the page still");
+  const [gx, gy] = await middle(ID.grip + 1);
+  await swipe([gx, gy], [gx, gy + 50], 0, 120); await settle();
+  check(same((await state()).queue, [2, 1, 0, 3, 4]) && (await state()).scroll === lifted0, "touch: a song's grip drags it at once, with no wait");
+  await swipe(await middle(ID.song + 1), [qx, qy - 200], 0, 120); await settle();
+  const slow = await state();
+  check(same(slow.queue, [2, 1, 0, 3, 4]) && slow.scroll > lifted0 + 150, "touch: a swipe up the songs scrolls the page");
+  await swipe([PW - 8, 300], [PW - 8, 600], 0, 120); await settle();
+  const before1 = (await state()).scroll;
+  await swipe([PW - 8, 600], [PW - 8, 450]);
+  const atLift = (await state()).scroll;
+  await settle();
+  const flung = (await state()).scroll;
+  check(atLift > before1 && flung > atLift + 40, `touch: a fast swipe flings (${atLift - before1} px under the finger, ${flung - atLift} px more after it)`);
+
+  // Sales and confetti.
+  await bring(ID.seg);
+  check(await fits(few(ID.seg, 3), 40), "the year tabs are on screen and at least 40 px tall");
+  await tap(ID.seg + 1); await settle();
+  await bring(ID.bar + 2); await tap(ID.bar + 2); await settle(); await shot("10-month");
+  const sales = await state();
+  check(sales.year === 1 && sales.pinned === 2, "touch: a tap picks the year, another pins a month");
+  await bring(ID.stage); await tap(ID.stage); await sleep(150); await shot("10-confetti");
+  check((await state()).particles === 140, "touch: a tap on the stage bursts 140 particles");
+  await settle();
+
+  // The sheet: as wide as the phone allows, the page locked under it, closed by Done, by the scrim, or by pulling.
+  await toTop(); await bring(ID.about); await tap(ID.about); await settle(); await shot("10-sheet");
+  const sheetBox = (await rect(ID.sheet))!, locked = (await state()).scroll;
+  check(sheetBox[0]! >= 0 && sheetBox[0]! + sheetBox[2]! <= PW && sheetBox[3]! > 200 && (await fits([ID.done], 40)), `touch: the sheet fits the phone (${sheetBox[2]} px wide)`);
+  await swipe([PW / 2, 300], [PW / 2, 100], 0, 120); await settle();
+  check((await state()).sheetOpen && (await state()).scroll === locked, "the page does not scroll under the sheet");
+  const [hx, hy] = [sheetBox[0]! + 60, sheetBox[1]! + 50];
+  await swipe([hx, hy], [hx, hy + 40], 0, 120, true);
+  const pulled = (await rect(ID.sheet))![1]!;
+  await touch("touchEnd", 0, 0); await settle();
+  check(Math.abs(pulled - sheetBox[1]! - 40) < 2 && (await state()).sheetOpen && (await rect(ID.sheet))![1] === sheetBox[1], "touch: the sheet follows a pull, and springs back from a short one");
+  await swipe([hx, hy], [hx, hy + 130], 0, 120); await settle();
+  check(!(await state()).sheetOpen && (await rect(ID.sheet)) === null, "touch: pulled further and let go, it closes");
+  await tap(ID.about); await settle(); await tap(ID.done); await settle();
+  const viaDone = (await state()).sheetOpen;
+  await tap(ID.about); await settle(); await touch("touchStart", PW / 2, 120); await sleep(40); await touch("touchEnd", PW / 2, 120); await settle();
+  check(!viaDone && !(await state()).sheetOpen, "touch: Done closes it, and so does a tap on the scrim");
+  const quiet = await frames(); await sleep(800);
+  check((await frames()) === quiet, "phone: idle again, no frames drawn");
+
+  // Turned on its side, and back.
+  await setViewport(PH, PW, true, 3); await settle(); await shot("10-landscape");
+  await toTop(); await bring(ID.toggle + 2); await tap(ID.toggle + 2); await settle();
+  await setViewport(PW, PH, true, 3); await settle(); await toTop();
+  check((await state()).switches[2] === 1 && (await fits(few(ID.toggle, 3), 40)), "phone: still works after turning it on its side and back");
+
+  const problems = consoleLines.filter((l) => /^\[(error|warning|exception)\]/.test(l));
+  check(problems.length === 0, `no errors or warnings in the console${problems.length ? ":\n  " + problems.join("\n  ") : ""}`);
+} catch (e) {
+  console.error(`FAIL ${(e as Error).message}`); failed++;
+} finally {
+  await browser.close();
+}
+if (shots) console.log(`screenshots in ${shots}`);
+process.exit(failed ? 1 : 0);
