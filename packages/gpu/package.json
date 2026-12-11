@@ -1,9 +1,11 @@
 {
   "name": "@kite/gpu",
   "version": "0.0.1",
-  "description": "Allocation-free immediate-mode WebGPU UI: flex layout, text, scrolling, springs, drag and touch on one canvas",
+  "description": "Allocation-free immediate-mode UI for WebGPU, with a WebGL2 fallback: flex layout, text, scrolling, springs, drag and touch on one canvas",
   "keywords": [
     "webgpu",
+    "webgl2",
+    "webgl",
     "ui",
     "gui",
     "immediate-mode",

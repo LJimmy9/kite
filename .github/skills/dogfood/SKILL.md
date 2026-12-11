@@ -133,5 +133,12 @@ Final message: concise summary of the top friction items and the log path.
   always offers the feature. Hide adapter features before the page loads (`Page.addScriptToEvaluateOnNewDocument`)
   and compare a screenshot; crash the GPU process (`Browser.crashGpuProcess`) to see a lost device. After that
   crash the 2D canvas that holds the glyphs comes back blank, later than the device and not always with an event.
+- Chrome is one engine. WebKit draws a character it has no glyph for (DEL, U+007F) as a box that it measures as
+  having no height, and that ink landed on the glyphs next to it in the atlas: clip every glyph to its cell, and
+  run the page in a WebKit build too (Playwright ships one, with WebGPU, that needs no Safari setting).
+- The WebGL2 fallback is the same kind of unseen path: hide `navigator.gpu` before the page loads to take it,
+  compare the picture with WebGPU's, and lose the context (`WEBGL_lose_context`) to see it rebuilt. A canvas
+  keeps the kind of context it first gave out, so a running page changes renderer on a new canvas.
+  `npm run demo:check -- --webgl2` runs every check on the fallback.
 - A/B cheaply: back up `packages/gpu/src`, hand-revert only the per-frame paths you changed, run 16 trials, restore.
   md-mobile's touch-scroll check fails ~1 run in 6 (30–50 B/iteration) with or without the round-4 changes.

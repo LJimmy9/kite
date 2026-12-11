@@ -1,9 +1,11 @@
 {
   "name": "kite-monorepo",
   "version": "0.0.1",
-  "description": "Immediate-mode WebGPU UI toolkit for TypeScript with zero per-frame allocations",
+  "description": "Immediate-mode WebGPU UI toolkit for TypeScript, with a WebGL2 fallback and zero per-frame allocations",
   "keywords": [
     "webgpu",
+    "webgl2",
+    "webgl",
     "ui",
     "gui",
     "immediate-mode",

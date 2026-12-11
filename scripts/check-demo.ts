@@ -2,7 +2,8 @@
 // shaders compile on a real GPU, that animations run and then stop, that an idle page draws nothing, that
 // animating allocates nothing, and that on a phone-sized screen every gesture works under a finger.
 //
-//   npm run demo && npm run demo:check          (--shots <dir> keeps screenshots; --headed opens a window)
+//   npm run demo && npm run demo:check          (--shots <dir> keeps screenshots; --headed opens a window;
+//                                                --webgl2 runs it all on the fallback, as a browser without WebGPU)
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +12,8 @@ import { ID } from "../demo/demo.ts";
 import { captureConsole, click, evaluate, launchChrome, mouse, navigate, screenshot, sleep, wheel, type Cdp } from "./cdp.ts";
 
 const args = process.argv.slice(2), flag = (name: string): string | undefined => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1] ?? ""; };
-const file = join(import.meta.dirname, "../demo.html"), shots = flag("--shots");
+const file = join(import.meta.dirname, "../demo.html"), shots = flag("--shots"), fallback = flag("--webgl2") !== undefined;
+const NO_WEBGPU = `Object.defineProperty(Navigator.prototype, "gpu", { get() { return undefined; } });`;
 if (!existsSync(file)) { console.error("demo.html is missing: run `npm run demo` first"); process.exit(1); }
 
 let failed = 0;
@@ -43,7 +45,7 @@ async function settle(quiet = 400, limit = 15000): Promise<{ drawn: number; ms: 
 const setViewport = (width: number, height: number, mobile = false, deviceScaleFactor = 2): Promise<unknown> =>
   page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor, mobile });
 type Form = { name: string; plan: number; seats: number; yearly: boolean; agreed: boolean; menuOpen: boolean; focused: boolean };
-type State = { switches: number[]; days: number[]; year: number; pinned: number; sheetOpen: boolean; queue: number[]; scroll: number; particles: number; form: Form };
+type State = { switches: number[]; webgl2: boolean; days: number[]; year: number; pinned: number; sheetOpen: boolean; queue: number[]; scroll: number; particles: number; form: Form };
 const key = (name: string, code: number): Promise<unknown> => page.send("Input.dispatchKeyEvent", { type: "keyDown", key: name, code: name, windowsVirtualKeyCode: code });
 const state = (): Promise<State> => js<State>("peek()");
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
@@ -60,6 +62,7 @@ async function mouseSweep(from: [number, number], to: [number, number]): Promise
 
 try {
   const consoleLines = captureConsole(page);
+  if (fallback) { await page.send("Page.enable"); await page.send("Page.addScriptToEvaluateOnNewDocument", { source: NO_WEBGPU }); }
   await page.send("Log.enable");
   page.on("Log.entryAdded", (p) => { const e = p.entry as { level: string; text: string }; consoleLines.push(`[${e.level}] ${e.text}`); });
   // Count and time the page's frames from outside it. (Not by wrapping app.ui.frame: a property added to the Ui
@@ -72,7 +75,7 @@ try {
   await setViewport(1280, 820);
   await navigate(page, pathToFileURL(file).href);
   await started();
-  console.log(`Chrome ${(await page.send<{ product: string }>("Browser.getVersion")).product.split("/")[1]}, GPU: ${await js<string>("navigator.gpu.requestAdapter().then((a) => a.info.vendor + ' ' + a.info.architecture)")}`);
+  console.log(`Chrome ${(await page.send<{ product: string }>("Browser.getVersion")).product.split("/")[1]}, GPU: ${await js<string>("navigator.gpu ? navigator.gpu.requestAdapter().then((a) => a.info.vendor + ' ' + a.info.architecture) : 'WebGPU hidden, drawing with WebGL2'")}`);
 
   // 1. Loads, plays its entrance, and goes quiet.
   const entrance = await settle();
@@ -378,7 +381,7 @@ try {
 
   // Turned on its side (the cards go two across, as on a tablet), and back.
   await setViewport(PH, PW, true, 3); await settle(); await shot("10-landscape");
-  const beside = (await rect(ID.name))![0]! > (await rect(ID.about))![0]! + 200 && (await rect(ID.name))![1]! < (await rect(ID.about))![1]!;
+  const beside = (await rect(ID.name))![0]! > (await rect(ID.day))![0]! + 200 && (await rect(ID.name))![1]! < (await rect(ID.day))![1]!;
   await toTop(); await bring(ID.toggle + 2); await tap(ID.toggle + 2); await settle();
   await setViewport(PW, PH, true, 3); await settle(); await toTop();
   check(beside && (await state()).switches[2] === 1 && (await fits(few(ID.toggle, 3), 40)), "phone: on its side the cards go two across; it still works there and turned back");
@@ -397,6 +400,8 @@ try {
   const problems = consoleLines.filter((l) => /^\[(error|warning|exception)\]/.test(l));
   check(problems.length === 0, `no errors or warnings in the console${problems.length ? ":\n  " + problems.join("\n  ") : ""}`);
 
+  if (fallback) check((await js<string>("app.api")) === "webgl2", "all of the above was drawn with WebGL2");
+  else {
   // 11. Two things phones do that this machine's GPU doesn't. The Controls card is compared as a picture: it has
   //     text, shapes and gradients, and nothing on it that changes by itself.
   const clip = { x: 0, y: 70, width: PW, height: 340, scale: 1 };
@@ -424,6 +429,44 @@ try {
   const back = await grab(); await shot("11-after-gpu-loss");
   await tap(ID.toggle); await settle();
   check(alike(usual, back) && (await state()).switches[0] === 1, `a lost GPU device is replaced and the page draws again (picture of ${back.length} bytes, ${usual.length} before)`);
+
+  // 12. No WebGPU at all (older iPhones, browsers that have not shipped it): the same page, drawn with WebGL2. Then that context
+  //     lost and given back, which is what a phone does to WebGL pages it has put aside.
+  const none = (await page.send("Page.addScriptToEvaluateOnNewDocument", { source: NO_WEBGPU })) as { identifier: string };
+  const heard = consoleLines.length;
+  await navigate(page, pathToFileURL(file).href); await settle(); await shot("12-webgl2");
+  const drawn = await grab(), api = await js<string>("app.api"), noise = consoleLines.slice(heard).filter((l) => /^\[(error|warning|exception)\]/.test(l));
+  await tap(ID.toggle); await settle(); await swipe(await middle(ID.day + 6), await middle(ID.day + 3)); await settle();
+  const touched = await state();
+  check(api === "webgl2" && alike(usual, drawn) && noise.length === 0 && touched.switches[0] === 1 && same(touched.days, [1, 1, 1, 1, 1, 1, 1]),
+    `without WebGPU the page is drawn with WebGL2, looks the same and answers touch${noise.length ? ":\n  " + noise.join("\n  ") : ""}`);
+  await tap(ID.toggle); await swipe(await middle(ID.day + 6), await middle(ID.day + 5)); await settle();
+  await js("(() => { const x = document.querySelector('canvas').getContext('webgl2').getExtension('WEBGL_lose_context'); x.loseContext(); setTimeout(() => x.restoreContext(), 300); })()");
+  await sleep(1500); await settle();
+  const regained = await grab(); await shot("12-webgl2-regained");
+  await tap(ID.toggle); await settle();
+  check(alike(usual, regained) && (await state()).switches[0] === 1, `a lost WebGL2 context is rebuilt and the page draws again (picture of ${regained.length} bytes, ${usual.length} with WebGPU)`);
+  // Its switch is on there, and stays on: there is nothing else to draw with.
+  await tap(ID.toggle + 3); await sleep(1200); await settle();
+  check((await state()).webgl2 && (await js<string>("app.api")) === "webgl2", "without WebGPU the WebGL2 switch is on, and a tap leaves it on");
+  await page.send("Page.removeScriptToEvaluateOnNewDocument", none);
+
+  // 13. The renderer switch: WebGPU to WebGL2 and back on a running page. What is set stays set, the text field
+  //     still takes typing, and one canvas is left each time.
+  await navigate(page, pathToFileURL(file).href); await settle();
+  const now = (): Promise<string> => js<string>("app.api + ' ' + document.querySelectorAll('canvas').length");
+  const first = await now(), gpuPicture = await grab();
+  await tap(ID.day + 6); await tap(ID.toggle + 3); await sleep(1200); await settle(); await shot("13-switched-to-webgl2");
+  const second = await now(), glPicture = await grab();
+  await tap(ID.name); await sleep(200); await page.send("Input.insertText", { text: "Lin" }); await sleep(150);
+  await tap(ID.day + 5); await settle();
+  const onGl = await state();
+  check(first === "webgpu 1" && second === "webgl2 1" && alike(gpuPicture, glPicture) && onGl.webgl2 && onGl.form.name === "Lin" && same(onGl.days, [1, 1, 1, 1, 1, 1, 1]),
+    `the WebGL2 switch changes renderer on a running page: same picture, and it still takes taps and typing (${first} → ${second}, name "${onGl.form.name}")`);
+  await tap(ID.toggle + 3); await sleep(1200); await settle(); await shot("13-switched-back");
+  const third = await now(), backOn = await state();
+  check(third === "webgpu 1" && !backOn.webgl2 && backOn.form.name === "Lin" && same(backOn.days, [1, 1, 1, 1, 1, 1, 1]) && alike(gpuPicture, await grab()), `and back to WebGPU, with everything as it was (${third})`);
+  }
 } catch (e) {
   console.error(`FAIL ${(e as Error).message}`); failed++;
 } finally {

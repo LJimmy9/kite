@@ -1,7 +1,7 @@
 # kite
 
-**An immediate-mode UI toolkit for the web, drawn with WebGPU and written in TypeScript, that allocates nothing per
-frame.** You describe the whole UI in one `draw` function. kite lays it out in flexbox-style rows and columns,
+**An immediate-mode UI toolkit for the web, drawn with WebGPU (with a WebGL2 fallback) and written in TypeScript,
+that allocates nothing per frame.** You describe the whole UI in one `draw` function. kite lays it out in flexbox-style rows and columns,
 draws text, shadows and gradients as GPU quads in a single draw call, and animates with springs that keep no state
 of yours. In steady state the garbage collector has nothing to collect, so frames don't stutter.
 
@@ -9,9 +9,12 @@ of yours. In steady state the garbage collector has nothing to collect, so frame
   touch (tap, swipe to scroll with momentum, hold, sweep) on one `<canvas>`, on desktop and on phones.
 - **`@kite/mem`**: the memory. Typed views and struct-of-arrays tables carved once at startup out of a single
   sealed `ArrayBuffer` arena, with text, number formatting and undo history that don't allocate either.
+- **WebGPU, with a WebGL2 fallback.** `mount` draws with WebGPU where the browser has it and with WebGL2 where it
+  doesn't: the same quads, the same shader and the same picture, with nothing to configure.
 - **No runtime dependencies.**
-- **[`demo.html`](demo.html)**: the whole library and five small UIs in one standalone file of about 75 kB.
-  **[Try it live](https://ljimmy9.github.io/kite/)** in a browser with WebGPU, on a desktop or a phone.
+- **[`demo.html`](demo.html)**: the whole library and five small UIs in one standalone file of about 80 kB.
+  **[Try it live](https://ljimmy9.github.io/kite/)** on a desktop or a phone; a switch in it changes between
+  WebGPU and WebGL2 while it runs.
 
 Zero Node/OS imports in `packages/mem/src/` — runs identically in Node 24+, browsers, and Web Workers.
 `packages/mem` and `packages/gpu` have **zero dependencies on each other** and interoperate via two structural UTF-8 types that both declare:
@@ -21,8 +24,8 @@ The Ui never takes JS strings: make text with `labels()`, `staticBytes()` or `fm
 ## Workspace Layout
 
 - **`packages/mem`** (`@kite/mem`): Standalone allocation-free memory & data primitives (`Arena`, `History`, `defineStruct`, `defineTable` (with `.pool()` for rows added and removed at runtime, and `.list()` for rows used like an array of objects), `FixedString`, `FrameTextWriter`, `compileFormat`, `TextHeap`, `IndexList`, `NumList`, `ByteRing`, `sortU32`, `staticBytes`, `labels`, `decodeUtf8`, `encodeUtf8Into`, `fmt`). Each package's `scripts/test-alloc.ts` verifies zero steady-state allocation with V8.
-- **`packages/gpu`** (`@kite/gpu`): Standalone allocation-free WebGPU immediate-mode UI (`Ui`, `style`, `styles`, `createRenderer`, `mount`, `FIT`/`GROW`/`START`/`CENTER`/`END`/`STRETCH`/`BETWEEN`/`DISABLED`/`SELECTED`/`AUTO`) — flat typed style bank, 2-pass flex layout, direct UTF-8 4-phase ClearType glyph emission, shadows and gradients, springs and layout animation without animation state ([Motion](#motion)), 1 instanced draw call when dirty, `0` frames/sec when idle. `Ui.frame()` throws if a draw leaves a `row()`/`col()` open or calls `end()` too often.
-- **`demo/`** and **`demo.html`**: five small UIs on one canvas (switches and checkboxes that set in one sweep, a form with a text field, a select, a slider and radios, a drag-to-reorder list, an animated chart, confetti, toasts and a bottom sheet) in about 430 lines, `demo/demo.ts`, laid out for a desktop window and for a phone. `npm run demo` packs it with the library into the one standalone file `demo.html`: open it in a browser with WebGPU. Its source is the page's source.
+- **`packages/gpu`** (`@kite/gpu`): Standalone allocation-free immediate-mode UI for WebGPU, with a WebGL2 fallback (`Ui`, `style`, `styles`, `createRenderer`, `mount`, `FIT`/`GROW`/`START`/`CENTER`/`END`/`STRETCH`/`BETWEEN`/`DISABLED`/`SELECTED`/`AUTO`) — flat typed style bank, 2-pass flex layout, direct UTF-8 4-phase ClearType glyph emission, shadows and gradients, springs and layout animation without animation state ([Motion](#motion)), 1 instanced draw call when dirty, `0` frames/sec when idle. `Ui.frame()` throws if a draw leaves a `row()`/`col()` open or calls `end()` too often.
+- **`demo/`** and **`demo.html`**: five small UIs on one canvas (switches and checkboxes that set in one sweep, a form with a text field, a select, a slider and radios, a drag-to-reorder list, an animated chart, confetti, toasts and a bottom sheet) in about 460 lines, `demo/demo.ts`, laid out for a desktop window and for a phone. `npm run demo` packs it with the library into the one standalone file `demo.html`: open it in any current browser. Its fourth switch changes renderer, WebGPU or WebGL2, on the running page. Its source is the page's source.
 - **`scripts/`**: `build-demo.ts`; `check-demo.ts` drives `demo.html` in headless Chrome over the DevTools Protocol (frames, idle, input, allocations); `heap-profile.ts` finds what allocates in a Node process through the inspector; `metrics.ts` counts lines and branches; `cdp.ts` is the dependency-free protocol client they share.
 
 ## Examples
@@ -386,7 +389,8 @@ appear there (`app.pin(textarea, caretId)`). For on-screen keyboards, see below.
     in the textarea and diff each `input` against it, so backspace and autocorrect have context.
 - **A page left in the background.** A phone takes the GPU device away from a page it has put aside, and GPU
   processes crash. mount gets another device, draws the glyphs again and redraws, with nothing for you to do; if
-  you use `createRenderer()` yourself, make a new one when its `lost` promise settles.
+  you use `createRenderer()` yourself, make a new one when its `lost` promise settles. A lost WebGL2 context is
+  handled the same way.
 - **Phone GPUs.** Where the GPU has no dual-source blending, text is antialiased in grey, not per colour channel.
   Desktop Chrome always has it, so that path goes unseen unless you hide the feature, as `demo:check` does.
 - **Widths.** The demo has three layouts: one column below 700 px, cards two across up to 1040 px (a tablet, a
@@ -394,7 +398,14 @@ appear there (`app.pin(textarea, caretId)`). For on-screen keyboards, see below.
 - **Fonts.** Every font is rasterized into one atlas, and 1.5× screens fill it fastest (see `UiOptions.fonts`).
   Register a few text sizes rather than many; the console warns when glyphs don't fit. For a text-size setting or
   pinch zoom, `setFonts(ui, scaledFonts)` rebuilds the atlas on the same GPU device.
-- **Browsers.** WebGPU is required: Chrome and Edge on Android, Safari from iOS 26.
+- **Browsers.** WebGPU where the browser has it (Chrome and Edge on Android, Safari from iOS 26) and WebGL2
+  everywhere else (older iPhones, browsers that have not shipped WebGPU). The fallback draws the same picture,
+  with text antialiased in grey, and needs nothing from you.
+  - `app.api` says which one is drawing: `"webgpu"` or `"webgl2"`.
+  - `mount(canvas, { api: "webgl2", … })` asks for WebGL2 where there is WebGPU, to see or test the fallback.
+  - A canvas keeps the kind of context it first gave out. To change renderer on a running page, create the `Ui`
+    yourself, `destroy()` the app and mount the same `Ui` on a new canvas, as the demo's switch does: every
+    spring carries on from where it was.
 
 ## Rules
 

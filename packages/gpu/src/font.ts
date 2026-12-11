@@ -89,10 +89,15 @@ export const FontAtlas = {
             if (uA !== -1) uA = uA === -2 ? mw : mw === uA ? uA : -1;
             for (let p = 0; p < ph; p++) {
               const o = fb + (((i << sh) + p) << 3); g[o] = mw;
-              if (cp === 32) continue;
+              if (cp === 32 || cp === 127) continue;
               if (px + cw + 1 > W) { px = 1; py += rh + 1; rh = 0; }
               if (py + chH + 1 > H) { lost++; break; }
+              // Clipped to its cell: a browser's measurements can be smaller than what it then draws (WebKit draws a
+              // character it has no glyph for as a box it measures as having no height), and that ink would land on
+              // other glyphs.
+              ctx!.save(); ctx!.beginPath(); ctx!.rect(px, py, cw, chH); ctx!.clip();
               ctx!.fillText(ch, px + 2 + lf + p * .25, py + 2 + tp);
+              ctx!.restore();
               g[o + 1] = -(lf + 2); g[o + 2] = (aPx - tp - 2) * inv; g[o + 3] = cw * inv; g[o + 4] = chH * inv;
               gu[o + 5] = px | (py << 16); px += cw + 1; if (chH > rh) rh = chH;
             }

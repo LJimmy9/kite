@@ -1,4 +1,4 @@
-import { QUAD_BYTES, UNIFORM_BYTES, quadShader } from "./quad.ts";
+import { GL_FRAGMENT, GL_VERTEX, QUAD_BYTES, UNIFORM_BYTES, quadShader } from "./quad.ts";
 import { UI_INTERNAL, Ui, type UiOptions } from "./ui.ts";
 
 type U = unknown;
@@ -17,6 +17,8 @@ export interface Renderer {
   render(viewW: number, viewH: number, dpr: number, clearColor?: number): void; destroy(): void;
   /** Settles when the browser takes the GPU device away (a page left in the background on a phone, a GPU crash): make a new renderer then. */
   readonly lost: Promise<unknown>;
+  /** What draws: WebGPU, or WebGL2 where the browser has no WebGPU (the same picture, with text antialiased in grey). */
+  readonly api: "webgpu" | "webgl2";
 }
 interface MountHooks {
   /** Describes the whole UI; runs whenever the app is invalidated (never while idle). `ui.width`/`ui.height` give the canvas size. */
@@ -53,12 +55,16 @@ interface MountHooks {
    * or contenteditable element never arrive here; listen on `window` yourself for shortcuts that must work there.
    */
   readonly onKeyDown?: (e: KeyboardEvent) => boolean;
+  /** `"webgl2"` draws with WebGL2 even where the browser has WebGPU (to see or test the fallback). Left out, WebGPU is used wherever there is one. */
+  readonly api?: Renderer["api"];
 }
 /** Ui options, or a `ui` you created yourself (so code outside draw can use it). */
 export type MountOptions = MountHooks & (UiOptions | { readonly ui: Ui });
 /** A mounted app. Call invalidate() (or `ui.invalidate()`) after changing state outside draw (network data, timers) to redraw once. */
 export interface MountedApp {
   readonly ui: Ui; invalidate(): void; destroy(): void;
+  /** What is drawing: WebGPU, or WebGL2 where the browser has no WebGPU. */
+  readonly api: Renderer["api"];
   /**
    * Keeps a DOM element (a native `<input>`, say) over interactive node `id`: after every frame it is moved and
    * sized to the node's visible box, and hidden while the node isn't drawn. Give the element `position: absolute`
@@ -67,11 +73,67 @@ export interface MountedApp {
   pin(el: HTMLElement, id: number): void;
 }
 
-export async function createRenderer(canvas: HTMLCanvasElement, ui: Ui): Promise<Renderer> {
-  const gpu = (navigator as U as { gpu?: GN }).gpu, adp = await gpu?.requestAdapter();
-  const ctx = canvas.getContext("webgpu") as U as { configure(c: U): void; getCurrentTexture(): GT } | null;
-  if (!adp || !ctx) throw Error("No GPU");
-  const D = "dual-source-blending", ds = adp.features.has(D), dev = await adp.requestDevice(ds ? { requiredFeatures: [D] } : {});
+/** The renderer for browsers without WebGPU: the same quads, uniforms and atlas, drawn with WebGL2. */
+function glRenderer(canvas: HTMLCanvasElement, ui: Ui): Renderer {
+  const gl = canvas.getContext("webgl2", { antialias: false });
+  if (!gl) throw Error("No GPU");
+  const inn = ui[UI_INTERNAL], prog = gl.createProgram()!, AB = gl.ARRAY_BUFFER, UB = gl.UNIFORM_BUFFER, T2 = gl.TEXTURE_2D;
+  for (const [type, code] of [[gl.VERTEX_SHADER, GL_VERTEX], [gl.FRAGMENT_SHADER, GL_FRAGMENT]] as const) {
+    const sh = gl.createShader(type)!; gl.shaderSource(sh, code); gl.compileShader(sh); gl.attachShader(prog, sh);
+  }
+  gl.linkProgram(prog);
+  // A context that is already lost links nothing and says nothing: only a live one can have a real error.
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS) && !gl.isContextLost()) throw Error("No GPU: " + gl.getProgramInfoLog(prog));
+  gl.useProgram(prog); gl.uniformBlockBinding(prog, gl.getUniformBlockIndex(prog, "U"), 0);
+  const uBuf = gl.createBuffer(), qBuf = gl.createBuffer(), tex = gl.createTexture();
+  gl.bindBufferBase(UB, 0, uBuf); gl.bufferData(UB, UNIFORM_BYTES, gl.DYNAMIC_DRAW);
+  gl.bindVertexArray(gl.createVertexArray()); gl.bindBuffer(AB, qBuf);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 4, gl.FLOAT, false, QUAD_BYTES, 0); gl.vertexAttribDivisor(0, 1);
+  gl.enableVertexAttribArray(1); gl.vertexAttribIPointer(1, 4, gl.UNSIGNED_INT, QUAD_BYTES, 16); gl.vertexAttribDivisor(1, 1);
+  gl.bindTexture(T2, tex); gl.texParameteri(T2, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(T2, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  let qB = -1, by = new Uint8Array(0), uArr = new Float32Array(4), upV = 0, lc = -1, lcc = 0;
+  return {
+    api: "webgl2",
+    // Lost, the context can do nothing until the browser gives it back: that is when to make the renderer again.
+    lost: new Promise(r => { canvas.addEventListener("webglcontextlost", e => e.preventDefault(), { once: true }); canvas.addEventListener("webglcontextrestored", r, { once: true }); }),
+    render(w, h, dpr, cc = 0x0f1117ff) {
+      inn.z(dpr);
+      if (inn.V !== upV) {
+        upV = inn.V;
+        if (inn.f.byteLength !== qB) { qB = inn.f.byteLength; gl.bufferData(AB, qB, gl.DYNAMIC_DRAW); by = new Uint8Array(inn.quadBuffer); uArr = new Float32Array(inn.quadBuffer, qB, 4); uArr.fill(0); }
+        const a = inn.a;
+        if (a.cv) gl.texImage2D(T2, 0, gl.RGBA, a.w, a.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, a.cv);
+      }
+      const vc = +(w !== uArr[0] || h !== uArr[1] || dpr !== uArr[2]);
+      if (vc) { uArr.set([w, h, dpr]); gl.viewport(0, 0, canvas.width, canvas.height); }
+      const cn = inn.K;
+      if (vc || cn > 1 || lcc !== 1) { lcc = cn; const o = vc ? 0 : 16; gl.bufferSubData(UB, o, by, qB + o, (cn + vc) * 16); }
+      const n = ui.quadCount;
+      if (n > 0) gl.bufferSubData(AB, 0, by, 0, n * QUAD_BYTES);
+      if (cc !== lc) { lc = cc; gl.clearColor((cc >>> 24) / 255, (cc >>> 16 & 255) / 255, (cc >>> 8 & 255) / 255, (cc & 255) / 255); }
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (n > 0) gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+    },
+    destroy() { gl.deleteBuffer(uBuf); gl.deleteBuffer(qBuf); gl.deleteTexture(tex); gl.deleteProgram(prog); },
+  };
+}
+
+/**
+ * Draws a Ui's quads on a canvas with WebGPU, or with WebGL2 where the browser has no WebGPU (or when `api` is
+ * `"webgl2"`). Throws where it has neither. A canvas keeps the kind of context it first gave out: to change from
+ * one to the other, use a new canvas.
+ */
+export async function createRenderer(canvas: HTMLCanvasElement, ui: Ui, api?: Renderer["api"]): Promise<Renderer> {
+  if (api === "webgl2") return glRenderer(canvas, ui);
+  // A browser can have WebGPU and still give no adapter or no device (a GPU it doesn't trust): that is WebGL2's
+  // case too. The canvas is asked for its WebGPU context only once there is a device, because it keeps the first
+  // kind of context it gives out.
+  const gpu = (navigator as U as { gpu?: GN }).gpu, D = "dual-source-blending";
+  let dev: GD | undefined, ds = false;
+  try { const adp = await gpu?.requestAdapter(); if (adp) dev = await adp.requestDevice((ds = adp.features.has(D)) ? { requiredFeatures: [D] } : {}); } catch { /* WebGL2, then */ }
+  const ctx = dev ? canvas.getContext("webgpu") as U as { configure(c: U): void; getCurrentTexture(): GT } | null : null;
+  if (!dev || !ctx) return glRenderer(canvas, ui);
   const format = gpu!.getPreferredCanvasFormat(), q = dev.queue;
   ctx.configure({ device: dev, format, alphaMode: "premultiplied" });
 
@@ -92,7 +154,7 @@ export async function createRenderer(canvas: HTMLCanvasElement, ui: Ui): Promise
   let tex: GT | null = null, bg: U = null, upV = 0, lc = -1, lcc = 0;
 
   return {
-    lost: dev.lost,
+    api: "webgpu", lost: dev.lost,
     render(w, h, dpr, cc = 0x0f1117ff) {
       inn.z(dpr);
       if (inn.V !== upV) {
@@ -121,7 +183,7 @@ export async function createRenderer(canvas: HTMLCanvasElement, ui: Ui): Promise
 
 export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Promise<MountedApp> {
   const ui = "ui" in opts ? opts.ui : new Ui(opts);
-  let ren = await createRenderer(canvas, ui);
+  let ren = await createRenderer(canvas, ui, opts.api);
   const { draw, onFrame, onWheel, onKeyDown, onPointer } = opts, P = performance, inn = ui[UI_INTERNAL];
   const pins: { e: HTMLElement; i: number; b: Float32Array }[] = [], box = new Float32Array(4);
   let vw = 1, vh = 1, dpr = 1, dirty = 1, raf = 0, dead = 0, cur = 0, wake = 0;
@@ -160,7 +222,7 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   // device the canvas would stay frozen until a reload. Try again every second until there is one.
   const heal = (r: Renderer): void => {
     r.lost.then(async () => {
-      while (!dead) try { heal(ren = await createRenderer(canvas, ui)); return ink(8); } catch { await new Promise(f => setTimeout(f, 1000)); }
+      while (!dead) try { heal(ren = await createRenderer(canvas, ui, opts.api)); return ink(8); } catch { await new Promise(f => setTimeout(f, 1000)); }
     });
   };
   // The canvas the glyphs are drawn on goes with the GPU process, and comes back some time after it, not always
@@ -251,8 +313,8 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   const ro = new ResizeObserver(() => { sync(); inv(); });
   ro.observe(canvas); sync(); inn.z(dpr); renderNow();
   return {
-    ui, invalidate: inv,
+    ui, invalidate: inv, get api() { return ren.api; },
     pin(e, i) { pins.push({ e, i, b: new Float32Array(4).fill(-1) }); pin(); },
-    destroy() { if (dead) return; dead = 1; inn.Z = null; clearTimeout(wake); clearTimeout(hold); cancelAnimationFrame(raf); cancelAnimationFrame(fr); ro.disconnect(); ac.abort(); ren.destroy(); },
+    destroy() { if (dead) return; dead = 1; if (inn.Z === inv) inn.Z = null; clearTimeout(wake); clearTimeout(hold); cancelAnimationFrame(raf); cancelAnimationFrame(fr); ro.disconnect(); ac.abort(); ren.destroy(); },
   };
 }

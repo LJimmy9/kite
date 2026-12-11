@@ -1,7 +1,8 @@
-// kite demo: five small UIs on one canvas, drawn with one draw call. Nothing here keeps animation state: draw()
-// describes where things are now, and spring() and glide() carry them there.
+// kite demo: five small UIs on one canvas, drawn with one draw call (by WebGPU, or by WebGL2: the fourth switch
+// changes between them). Nothing here keeps animation state: draw() describes where things are now, and spring()
+// and glide() carry them there.
 import { Arena, defineTable, f32, f64, fmt, labels, text, u16, u8 } from "@kite/mem";
-import { BETWEEN, CENTER, END, GROW, SELECTED, STRETCH, breakLines, mount, style, styles, type Ui } from "@kite/gpu";
+import { BETWEEN, CENTER, END, GROW, SELECTED, STRETCH, breakLines, mount, style, styles, type MountedApp, Ui } from "@kite/gpu";
 
 // Colours are top-level constants, not fields of an object: half of them are too large for V8's small integers,
 // and a field holding such a number hands out a fresh copy on every read until the function is fully compiled.
@@ -58,8 +59,8 @@ const S = styles({
 /** A finger rather than a mouse: only the wording changes, every gesture works with both. */
 const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
 const L = labels({
-  title: "kite", tagline: "springs, glides and fades with no animation state", about: "About", done: "Done", ms: " ms · ", quads: " quads",
-  controls: "Controls", controlsHint: "toggle() + spring()", slow: "Slow motion", toasts: "Toasts", pink: "Pink accent", notify: "Show a toast", hello: "Hello from a toast",
+  title: "kite", tagline: "springs, glides and fades with no animation state", about: "About", done: "Done", ms: " ms · ", quads: " quads", gpu: " · WebGPU", gl: " · WebGL2",
+  controls: "Controls", controlsHint: "toggle() + spring()", slow: "Slow motion", toasts: "Toasts", pink: "Pink accent", gl2: "Draw with WebGL2", nowGl: "Now drawing with WebGL2", nowGpu: "Now drawing with WebGPU", noGpu: "No WebGPU in this browser", noGl: "No WebGL2 in this browser", notify: "Show a toast", hello: "Hello from a toast",
   days: "MTWTFSS", sweep: coarse ? "Swipe across several to set them together" : "Press one and drag across the rest",
   form: "Form", formHint: "pin() + raise() + drag()", name: "Name", plan: "Plan", seats: "Seats", billing: "Billing", monthly: "Monthly", yearly: "Yearly −20%",
   terms: "I agree to the terms", start: "Start for $", perMonth: " a month", free: "Free", pro: "Pro · $10 a seat", team: "Team · $25 a seat", caret: "▾", check: "✓", welcome: "You're in",
@@ -88,14 +89,14 @@ const ART = [0xf472b6ff, 0x5b8cffff, 0xfbbf24ff, 0x34d399ff, 0xa78bfaff].map((bg
 const CONFETTI = [0xf472b6ff, 0x5b8cffff, 0xfbbf24ff, 0x34d399ff, 0xffffffff].map((bg) => style({ radius: 2, bg }));
 const DOT = [DIM, GREEN].map((bg) => style({ radius: 4, bg }));
 const SALES = [[38, 52, 44, 70, 61, 85, 96, 88, 73, 64, 90, 118], [55, 48, 67, 81, 76, 104, 92, 110, 97, 84, 112, 126], [72, 86, 64, 98, 120, 93, 131, 115, 140, 108, 127, 150]].map((y) => new Uint8Array(y));
-const YEARS = [L.y0, L.y1, L.y2], sw = new Uint8Array([0, 1, 0]), days = new Uint8Array([1, 1, 1, 1, 1, 0, 0]);
+const YEARS = [L.y0, L.y1, L.y2], sw = new Uint8Array([0, 1, 0, 0]), days = new Uint8Array([1, 1, 1, 1, 1, 0, 0]);
 const scroll = new Uint32Array(1), stage = new Float32Array(4), box = new Float32Array(4), lines = new Uint32Array(8);
 const PLANS = [L.free, L.pro, L.team], PRICE = [0, 10, 25], typed = new Uint8Array(96);
 let year = 2, pinned = -1, sheetOpen = false, grabbed = -1, top = -1, frameUs = 0, quadCount = 0, seed = 7, noteCount = 0;
 let plan = 1, seats = 4, yearly = false, agreed = false, menuOpen = false, focused = false, covered = true, typedLength = 0, shakeUntil = 0.5;
 /** What is set now, for the console and for the checks. */
 export const peek = () => ({
-  switches: [...sw], days: [...days], year, pinned, sheetOpen, queue: [...songs.id.subarray(0, songs.length)], scroll: scroll[0], particles: bits.count[0],
+  switches: [...sw.subarray(0, 3)], webgl2: sw[3]! > 0, days: [...days], year, pinned, sheetOpen, queue: [...songs.id.subarray(0, songs.length)], scroll: scroll[0], particles: bits.count[0],
   form: { name: new TextDecoder().decode(typed.subarray(0, typedLength)), plan, seats, yearly, agreed, menuOpen, focused },
 });
 /** The name field's text changed (the native input says so; so does a test). */
@@ -103,6 +104,7 @@ export function rename(value: string): void { typedLength = new TextEncoder().en
 
 // ── Toasts: slide in, wait, fade out; the others glide into the gap ──────────────────────────────────────────────
 let slim = false;                                        // one column, on a phone: tighter margins
+let webgl = false;                                       // drawn with WebGL2: the fourth switch asks for it, and a browser without WebGPU has nothing else
 function toast(label: Uint8Array, on = 1): void {
   const n = sw[1] ? notes.push() : -1;
   if (n >= 0) { notes.born[n] = -1; notes.key[n] = noteCount++ & 63; notes.on[n] = on; notes.label.setBytes(n, label); }
@@ -127,7 +129,7 @@ function toggle(ui: Ui, n: number, label: Uint8Array): void {
   const id = ID.toggle + n, was = sw[n]! > 0;
   ui.row(S.setting, id);                                 // the whole row is the switch: easy to hit, easy to sweep
   const on = ui.toggle(id, was), squash = ui.spring(K.squash + n, ui.pressedId === id ? 6 : 0, 140);   // wider while held
-  if (on !== was) { sw[n] = +on; toast(label, +on); }
+  if (on !== was) { sw[n] = +on; if (n < 3) toast(label, +on); }   // the renderer switch says what happened once it has
   ui.text(label);
   ui.row(S.track); ui.color(ui.hoveredId === id ? LIFT : LINE, GREEN, ui.spring(K.track + n, on ? 255 : 0, 200));
   ui.bar(22 + squash, 22, S.thumb); ui.shift(ui.spring(K.thumb + n, on ? 20 : 0, 320, 0.45) - (on ? squash : 0), 0);
@@ -135,7 +137,7 @@ function toggle(ui: Ui, n: number, label: Uint8Array): void {
   ui.end();
 }
 function controls(ui: Ui): void {
-  ui.col(S.stack); toggle(ui, 0, L.slow); toggle(ui, 1, L.toasts); toggle(ui, 2, L.pink); ui.end();
+  ui.col(S.stack); toggle(ui, 0, L.slow); toggle(ui, 1, L.toasts); toggle(ui, 2, L.pink); toggle(ui, 3, L.gl2); ui.end();
   ui.speed = sw[0] ? 0.2 : 1;
   ui.row(slim ? S.daysSlim : S.days);                    // checkboxes are toggles too: one sweep sets a run of days
   for (let d = 0; d < 7; d++) {
@@ -356,7 +358,8 @@ function sheet(ui: Ui): void {
   ui.end();
 }
 function stats(ui: Ui): void {
-  ui.text(fmt.begin().u32((frameUs / 1000) | 0).byte(46).byte(48 + (((frameUs % 1000) / 100) | 0)).byte(48 + (((frameUs % 100) / 10) | 0)).bytes(L.ms).u32Comma(quadCount).bytes(L.quads).end(), S.small);
+  const line = fmt.begin().u32((frameUs / 1000) | 0).byte(46).byte(48 + (((frameUs % 1000) / 100) | 0)).byte(48 + (((frameUs % 100) / 10) | 0)).bytes(L.ms).u32Comma(quadCount).bytes(L.quads);
+  ui.text(line.bytes(webgl ? L.gl : L.gpu).end(), S.small);
 }
 
 /**
@@ -415,9 +418,15 @@ if (typeof document !== "undefined") {
     if (focused !== (document.activeElement === name)) focused ? name.focus() : name.blur();
     if (showing === covered) name.style.visibility = (showing = !covered) ? "" : "hidden";
     name.style.pointerEvents = focused ? "" : "none";
+    swap();
   };
-  mount(document.querySelector("canvas")!, {
-    fonts: FONTS, extraChars: "Ü", clearColor: BG, maxNodes: 2048, maxQuads: 8192, draw,
+  // The Ui is made here, not by mount, so that it outlives a canvas: the fourth switch changes renderer, and a
+  // canvas keeps the kind of context it first gave out. The other renderer gets a new canvas, put after this one
+  // (so out of sight) until it has drawn a frame, and every spring carries on from where it was.
+  const ui = new Ui({ fonts: FONTS, extraChars: "Ü", maxNodes: 2048, maxQuads: 8192 });
+  let canvas = document.querySelector("canvas")!, app: MountedApp | undefined, noGpu = false;
+  const start = (on: HTMLCanvasElement, gl: boolean): Promise<void> => mount(on, {
+    ui, clearColor: BG, draw, ...(gl ? { api: "webgl2" } : {}),
     onFrame(ms, quads) { frameUs += (((ms * 1000) | 0) - frameUs) >> 2; quadCount = quads; tend(); },
     onPointer(e) { if (e.type === "pointerdown") name.blur(); return false; },   // a press on the canvas ends the typing, and still presses
     onKeyDown(e) {
@@ -428,14 +437,33 @@ if (typeof document !== "undefined") {
       else return false;
       return true;
     },
-  }).then(
-    (app) => {
-      document.body.append(name); app.pin(name, ID.name);
-      name.oninput = () => { rename(name.value); app.invalidate(); };
-      name.onblur = name.onfocus = () => { focused = document.activeElement === name; app.invalidate(); };
-      name.onkeydown = (e) => { if (e.key === "Enter" || e.key === "Escape") name.blur(); };
-      Object.assign(globalThis, { app, peek });          // to poke at from the console: app.ui, app.invalidate(), peek()
-    },
-    (e: Error) => { document.body.textContent = `This demo needs WebGPU (Chrome, Edge, Safari 26+). ${e.message}`; },
-  );
+  }).then((made) => {
+    const changed = on !== canvas;
+    // The canvas left behind gives its WebGL2 context back at once (a browser keeps only so many alive).
+    if (changed) { if (webgl) canvas.getContext("webgl2")?.getExtension("WEBGL_lose_context")?.loseContext(); canvas.remove(); canvas = on; }
+    app = made; app.pin(name, ID.name);
+    webgl = app.api === "webgl2";
+    if (webgl && !gl) { noGpu = true; sw[3] = 1; if (changed) toast(L.noGpu, 0); }   // asked for WebGPU, and there is none
+    else if (changed) toast(webgl ? L.nowGl : L.nowGpu);
+    Object.assign(globalThis, { app, peek });            // to poke at from the console: app.ui, app.invalidate(), peek()
+    app.invalidate();
+  });
+  // Changes renderer once nothing is held and the switch has come to rest (or half a second has gone by, when
+  // something else keeps moving), so the change itself is hardly seen.
+  let asked = 0;
+  const swap = (): void => {
+    if (!app || !sw[3] === !webgl) { asked = 0; return; }
+    asked ||= performance.now();
+    if (ui.pressedId || (ui.animating && performance.now() - asked < 500)) return;
+    asked = 0;
+    if (webgl && noGpu) { sw[3] = 1; toast(L.noGpu, 0); return app.invalidate(); }
+    const next = canvas.cloneNode() as HTMLCanvasElement, gl = !webgl;
+    app.destroy(); app = undefined; canvas.after(next);
+    start(next, gl).catch(() => { next.remove(); sw[3] = +webgl; toast(gl ? L.noGl : L.noGpu, 0); return start(canvas, webgl); });
+  };
+  document.body.append(name);
+  name.oninput = () => { rename(name.value); app?.invalidate(); };
+  name.onblur = name.onfocus = () => { focused = document.activeElement === name; app?.invalidate(); };
+  name.onkeydown = (e) => { if (e.key === "Enter" || e.key === "Escape") name.blur(); };
+  start(canvas, false).catch((e: Error) => { document.body.textContent = `This demo needs WebGPU or WebGL2. ${e.message}`; });
 }

@@ -333,6 +333,7 @@ console.log(`PASS @kite/gpu standalone layout, quads (${rects} rects + ${glyphs}
     textBaseline: "",
     fillRect(): void {},
     fillText(): void {},
+    save(): void {}, restore(): void {}, beginPath(): void {}, rect(): void {}, clip(): void {},
     measureText(s: string) {
       mockMeasureCalls++;
       const m = /(\d+(?:\.\d+)?)px/.exec(this.font);
