@@ -266,7 +266,7 @@ try {
   }
   /** Scrolls back to the top of the page. */
   async function toTop(): Promise<void> { for (let i = 0; i < 12 && (await state()).scroll > 0; i++) { await swipe([PW - 8, 250], [PW - 8, 750]); await settle(200); } }
-  const fits = async (ids: number[], minHeight: number): Promise<boolean> => (await Promise.all(ids.map(rect))).every((r) => !!r && r[0]! >= 0 && r[0]! + r[2]! <= PW && r[3]! >= minHeight);
+  const fits = async (ids: number[], minHeight: number, width = PW): Promise<boolean> => (await Promise.all(ids.map(rect))).every((r) => !!r && r[0]! >= 0 && r[0]! + r[2]! <= width && r[3]! >= minHeight);
   const few = (first: number, n: number): number[] => Array.from({ length: n }, (_, i) => first + i);
 
   check(await js<boolean>("matchMedia('(pointer: coarse)').matches") && (await rect(ID.name))![1]! > (await rect(ID.about))![1]!, "phone: one column, read as a touch screen");
@@ -376,14 +376,54 @@ try {
   const quiet = await frames(); await sleep(800);
   check((await frames()) === quiet, "phone: idle again, no frames drawn");
 
-  // Turned on its side, and back.
+  // Turned on its side (the cards go two across, as on a tablet), and back.
   await setViewport(PH, PW, true, 3); await settle(); await shot("10-landscape");
+  const beside = (await rect(ID.name))![0]! > (await rect(ID.about))![0]! + 200 && (await rect(ID.name))![1]! < (await rect(ID.about))![1]!;
   await toTop(); await bring(ID.toggle + 2); await tap(ID.toggle + 2); await settle();
   await setViewport(PW, PH, true, 3); await settle(); await toTop();
-  check((await state()).switches[2] === 1 && (await fits(few(ID.toggle, 3), 40)), "phone: still works after turning it on its side and back");
+  check(beside && (await state()).switches[2] === 1 && (await fits(few(ID.toggle, 3), 40)), "phone: on its side the cards go two across; it still works there and turned back");
+  // A tablet, upright: two across as well, with everything to press in the first two cards on screen at once.
+  await setViewport(820, 1180, true, 2); await settle(); await toTop(); await shot("10-tablet");
+  const pair = (await rect(ID.name))![0]! > 410 && (await rect(ID.about))![0]! < 410 && (await rect(ID.song))![1]! > (await rect(ID.submit))![1]!;
+  await tap(ID.day + 5); await settle();
+  check(pair && (await state()).days[5] === 1 && (await fits([...few(ID.toggle, 3), ...few(ID.day, 7), ID.name, ID.plan, ID.seats, ID.terms, ID.submit, ...few(ID.song, 5)], 40, 820)), "tablet: the form sits beside the controls, the queue below, and a tap lands");
+  await tap(ID.day + 5); await settle();
+  // The narrowest phones that have WebGPU are 360 px wide: seven checkboxes in a row must still be 40 px each.
+  await setViewport(360, 780, true, 3); await settle(); await toTop(); await shot("10-small");
+  const chip = (await rect(ID.day))!;
+  check(chip[2]! >= 40 && chip[3]! >= 40 && (await fits([...few(ID.toggle, 3), ...few(ID.day, 7), ID.notify, ID.about], 40, 360)), `small phone (360 px): the day checkboxes are ${chip[2]} × ${chip[3]} px`);
+  await setViewport(PW, PH, true, 3); await settle(); await toTop();
 
   const problems = consoleLines.filter((l) => /^\[(error|warning|exception)\]/.test(l));
   check(problems.length === 0, `no errors or warnings in the console${problems.length ? ":\n  " + problems.join("\n  ") : ""}`);
+
+  // 11. Two things phones do that this machine's GPU doesn't. The Controls card is compared as a picture: it has
+  //     text, shapes and gradients, and nothing on it that changes by itself.
+  const clip = { x: 0, y: 70, width: PW, height: 340, scale: 1 };
+  const grab = async (): Promise<string> => ((await page.send("Page.captureScreenshot", { format: "png", clip })) as { data: string }).data;
+  const alike = (a: string, b: string): boolean => Math.abs(a.length - b.length) < a.length * 0.03;
+  await page.send("Page.enable"); await navigate(page, pathToFileURL(file).href); await settle();
+  const usual = await grab(), seen = consoleLines.length;
+  // A GPU without dual-source blending, as on many phones: the shader draws text its other way.
+  const hidden = (await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `{
+    const real = GPU.prototype.requestAdapter;
+    GPU.prototype.requestAdapter = async function (...args) {
+      const adapter = await real.apply(this, args);
+      return adapter && { features: new Set([...adapter.features].filter((f) => f !== "dual-source-blending")), requestDevice: (d) => adapter.requestDevice(d) };
+    };
+  }` })) as { identifier: string };
+  await navigate(page, pathToFileURL(file).href); await settle(); await shot("11-plain-blending");
+  const plain = await grab(), said = consoleLines.slice(seen).filter((l) => /^\[(error|warning|exception)\]/.test(l));
+  await tap(ID.toggle); await settle();
+  check(alike(usual, plain) && said.length === 0 && (await state()).switches[0] === 1, `phone GPUs without dual-source blending draw the same page${said.length ? ":\n  " + said.join("\n  ") : ""}`);
+  await page.send("Page.removeScriptToEvaluateOnNewDocument", hidden);
+  // The GPU device taken from a running page, as a phone does to one left in the background (here its process is
+  // crashed): the page gets a new device and draws again by itself, glyphs and all, and still answers.
+  await navigate(page, pathToFileURL(file).href); await settle();
+  await page.send("Browser.crashGpuProcess"); await sleep(3000); await settle();
+  const back = await grab(); await shot("11-after-gpu-loss");
+  await tap(ID.toggle); await settle();
+  check(alike(usual, back) && (await state()).switches[0] === 1, `a lost GPU device is replaced and the page draws again (picture of ${back.length} bytes, ${usual.length} before)`);
 } catch (e) {
   console.error(`FAIL ${(e as Error).message}`); failed++;
 } finally {

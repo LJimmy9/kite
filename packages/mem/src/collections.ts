@@ -121,7 +121,7 @@ function sortVals(a: TypedArray, n: number, asc: boolean): void {
 /**
  * A fixed-capacity list of numbers in an Arena, with the methods of a JS array that don't allocate: `items[i]` is
  * element `i` (valid below `length`). `push` returns the new length, or -1 when full. Booleans store as 0/1 in a
- * Uint8Array. @kite/compile turns `number[]` and `boolean[]` declared with `@cap` into these.
+ * Uint8Array.
  */
 export class NumList<T extends TypedArray = Float64Array> {
   declare readonly count: Slot<Uint32Array>;

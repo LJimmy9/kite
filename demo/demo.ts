@@ -18,19 +18,20 @@ const song = { w: GROW, h: ROW_H - 4, padX: 8, gap: 12, align: CENTER, radius: 1
 const card = { w: GROW, pad: 20, gap: 12, align: STRETCH, bg: CARD, radius: 18, border: LINE, borderWidth: 1, shadow: 28 } as const;
 const toasts = { w: GROW, h: GROW, pad: 20, gap: 8, justify: END } as const;
 const input = { w: GROW, h: 40, padX: 12, gap: 8, align: CENTER, radius: 10, bg: INSET, border: LINE, borderWidth: 1, hoverBorder: DIM, selectedBorder: BLUE } as const;
-const primary = { h: 40, padX: 20, radius: 12, bg: BLUE, bg2: VIOLET, hoverBg: 0x82a8ffff } as const;
+const primary = { h: 40, padX: 20, radius: 12, bg: BLUE, bg2: VIOLET, hoverBg: 0x82a8ffff, activeBg: 0x4f78e6ff } as const;
 const S = styles({
   window: { w: GROW, h: GROW, clip: true },
-  page: { w: GROW, pad: 24, gap: 20, align: STRETCH }, pageNarrow: { w: GROW, pad: 16, gap: 16, align: STRETCH },
+  page: { w: GROW, pad: 24, gap: 20, align: STRETCH }, pageNarrow: { w: GROW, pad: 12, gap: 12, align: STRETCH },
   grid: { w: GROW, h: GROW, gap: 20, align: STRETCH }, gridTop: { w: GROW, gap: 20, align: STRETCH },
   card: { ...card, h: GROW }, cardFit: card,             // filling a grid cell, or as tall as what is in it
+  cardSlim: { ...card, pad: 16 },                        // on a phone: seven checkboxes stay 40 px wide on a 360 px screen
   between: { w: GROW, gap: 12, align: CENTER, justify: BETWEEN },
   line: { gap: 10, align: CENTER }, stack: { w: GROW, gap: 2 }, list: { w: GROW, gap: 4, align: STRETCH }, rows: { w: GROW, gap: 12 }, fill: { w: GROW, h: GROW }, center: { w: GROW, justify: CENTER },
   h1: { font: 2 }, h2: { font: 3 }, small: { font: 1, color: DIM }, big: { font: 4 }, body: { color: DIM },
   setting: { w: GROW, h: 44, gap: 12, align: CENTER, justify: BETWEEN },
   track: { w: 48, h: 28, padX: 3, radius: 14, align: CENTER },
   thumb: { radius: 11, bg: WHITE, shadow: 6 },
-  days: { w: GROW, gap: 6 }, day: { w: GROW, h: 40, radius: 10, align: CENTER, justify: CENTER, border: LINE, borderWidth: 1, hoverBorder: DIM },
+  days: { w: GROW, gap: 6 }, daysSlim: { w: GROW, gap: 4 }, day: { w: GROW, h: 40, radius: 10, align: CENTER, justify: CENTER, border: LINE, borderWidth: 1, hoverBorder: DIM },
   button: { h: 40, padX: 16, radius: 12, bg: LINE, hoverBg: LIFT, activeBg: 0x424e6bff },
   primary, submit: { ...primary, w: GROW },
   field: { w: GROW, h: 44, gap: 12, align: CENTER }, label: { w: 52, font: 1, color: DIM }, count: { w: 20, font: 3 },
@@ -101,6 +102,7 @@ export const peek = () => ({
 export function rename(value: string): void { typedLength = new TextEncoder().encodeInto(value, typed).written; }
 
 // ── Toasts: slide in, wait, fade out; the others glide into the gap ──────────────────────────────────────────────
+let slim = false;                                        // one column, on a phone: tighter margins
 function toast(label: Uint8Array, on = 1): void {
   const n = sw[1] ? notes.push() : -1;
   if (n >= 0) { notes.born[n] = -1; notes.key[n] = noteCount++ & 63; notes.on[n] = on; notes.label.setBytes(n, label); }
@@ -135,7 +137,7 @@ function toggle(ui: Ui, n: number, label: Uint8Array): void {
 function controls(ui: Ui): void {
   ui.col(S.stack); toggle(ui, 0, L.slow); toggle(ui, 1, L.toasts); toggle(ui, 2, L.pink); ui.end();
   ui.speed = sw[0] ? 0.2 : 1;
-  ui.row(S.days);                                        // checkboxes are toggles too: one sweep sets a run of days
+  ui.row(slim ? S.daysSlim : S.days);                    // checkboxes are toggles too: one sweep sets a run of days
   for (let d = 0; d < 7; d++) {
     ui.row(S.day, ID.day + d);
     const on = ui.toggle(ID.day + d, days[d]! > 0);
@@ -363,19 +365,21 @@ function stats(ui: Ui): void {
  */
 function openCard(ui: Ui, fill: boolean, n: number, title: Uint8Array, hint: Uint8Array): boolean {
   const a = Math.max(0, ui.spring(K.card + n, 255, 450, 0, -1 - 160 * n));   // starting further below 0 delays it
-  ui.col(fill ? S.card : S.cardFit); ui.alpha(a); ui.shift(0, (255 - a) >> 3);
+  ui.col(fill ? S.card : slim ? S.cardSlim : S.cardFit); ui.alpha(a); ui.shift(0, (255 - a) >> 3);
   ui.row(S.between); ui.text(title, S.h2); ui.text(hint, S.small); ui.end();
   return a === 255;
 }
 
 export function draw(ui: Ui): void {
-  const wide = ui.width >= 1040;                         // three cards over two; or one column, on a phone or in a narrow window
+  // Three cards over two in a wide window; one column on a phone; in between (a tablet, a phone on its side), pairs.
+  const wide = ui.width >= 1040, two = !wide && ui.width >= 700;
+  slim = !wide && !two;
   ui.col(S.window);
   if (sheetOpen || menuOpen) ui.scroll(scroll[0]!); else ui.scrollSlot(scroll);   // the page stays put under a sheet or a menu
   // Wide, the page fills the window: the top row is as tall as its tallest card and the bottom row takes the rest.
-  // Narrow, each card is as tall as its content and the page scrolls: wheel, touch drag and fling all come with
+  // Narrower, each card is as tall as its content and the page scrolls: wheel, touch drag and fling all come with
   // scrollSlot().
-  if (wide) { ui.col(S.page); ui.size(-1, Math.max(ui.height | 0, 820)); } else ui.col(S.pageNarrow);
+  if (wide) { ui.col(S.page); ui.size(-1, Math.max(ui.height | 0, 820)); } else ui.col(two ? S.page : S.pageNarrow);
   if (!wide) ui.col(S.stack);
   ui.row(S.between);
   if (wide) ui.row(S.line);
@@ -384,12 +388,14 @@ export function draw(ui: Ui): void {
   stats(ui);
   ui.end();
   if (!wide) { ui.text(L.tagline, S.small); ui.end(); }
-  if (wide) ui.row(S.gridTop);
+  if (wide || two) ui.row(S.gridTop);
   openCard(ui, false, 0, L.controls, L.controlsHint); controls(ui); ui.end();
   form(ui, openCard(ui, false, 1, L.form, L.formHint)); ui.end();
+  if (two) { ui.end(); ui.row(S.gridTop); }
   openCard(ui, false, 2, L.queue, L.queueHint); queue(ui); ui.end();
   if (wide) { ui.end(); ui.row(S.grid); }
-  openCard(ui, wide, 3, L.sales, L.salesHint); sales(ui, wide, (ui.width | 0) - 72); ui.end();
+  openCard(ui, wide, 3, L.sales, L.salesHint); sales(ui, wide, two ? (((ui.width | 0) - 68) >> 1) - 40 : (ui.width | 0) - 56); ui.end();
+  if (two) ui.end();
   openCard(ui, wide, 4, L.confetti, L.confettiHint); confetti(ui); ui.end();
   if (wide) ui.end();
   ui.end();

@@ -1,6 +1,15 @@
 {
   "name": "@kite/mem",
   "version": "0.0.1",
+  "description": "Allocation-free memory and data primitives: arena, struct-of-arrays tables, text, formatting and undo history in one ArrayBuffer",
+  "keywords": [
+    "arena",
+    "typed-arrays",
+    "struct-of-arrays",
+    "zero-allocation",
+    "typescript",
+    "data-oriented"
+  ],
   "private": true,
   "type": "module",
   "sideEffects": false,

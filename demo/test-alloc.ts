@@ -161,5 +161,7 @@ if (!process.execArgv.some((arg) => arg.startsWith("--inspect"))) {
   await measure("demo, everything moving (1280 wide)", 20_000);
   width = 390;
   await measure("demo, everything moving (390 wide) ", 20_000);
+  width = 820;
+  await measure("demo, everything moving (820 wide) ", 20_000);
   console.log("PASS demo steady state: no garbage collections, no allocation per frame");
 } else setInterval(() => {}, 1000);   // stay alive for the inspector

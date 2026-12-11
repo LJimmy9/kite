@@ -1,12 +1,17 @@
 # kite
 
-A steady-state allocation-free GPU UI toolkit for TypeScript, in three packages: `@kite/mem` is the memory it
-stands on, `@kite/gpu` draws UI with WebGPU, and `@kite/compile` turns ordinary JSX, CSS and arrays into code for
-both.
+**An immediate-mode UI toolkit for the web, drawn with WebGPU and written in TypeScript, that allocates nothing per
+frame.** You describe the whole UI in one `draw` function. kite lays it out in flexbox-style rows and columns,
+draws text, shadows and gradients as GPU quads in a single draw call, and animates with springs that keep no state
+of yours. In steady state the garbage collector has nothing to collect, so frames don't stutter.
 
-Steady-state allocation-free TypeScript monorepo:
-ergonomic typed views and Struct-of-Arrays tables carved once at startup out of a
-single sealed, fixed-page `ArrayBuffer`.
+- **`@kite/gpu`**: the UI. Layout, text, scrolling, hit-testing, springs and layout animation, drag to reorder, and
+  touch (tap, swipe to scroll with momentum, hold, sweep) on one `<canvas>`, on desktop and on phones.
+- **`@kite/mem`**: the memory. Typed views and struct-of-arrays tables carved once at startup out of a single
+  sealed `ArrayBuffer` arena, with text, number formatting and undo history that don't allocate either.
+- **No runtime dependencies.**
+- **[`demo.html`](demo.html)**: the whole library and five small UIs in one standalone file of about 75 kB.
+  **[Try it live](https://ljimmy9.github.io/kite/)** in a browser with WebGPU, on a desktop or a phone.
 
 Zero Node/OS imports in `packages/mem/src/` — runs identically in Node 24+, browsers, and Web Workers.
 `packages/mem` and `packages/gpu` have **zero dependencies on each other** and interoperate via two structural UTF-8 types that both declare:
@@ -17,7 +22,6 @@ The Ui never takes JS strings: make text with `labels()`, `staticBytes()` or `fm
 
 - **`packages/mem`** (`@kite/mem`): Standalone allocation-free memory & data primitives (`Arena`, `History`, `defineStruct`, `defineTable` (with `.pool()` for rows added and removed at runtime, and `.list()` for rows used like an array of objects), `FixedString`, `FrameTextWriter`, `compileFormat`, `TextHeap`, `IndexList`, `NumList`, `ByteRing`, `sortU32`, `staticBytes`, `labels`, `decodeUtf8`, `encodeUtf8Into`, `fmt`). Each package's `scripts/test-alloc.ts` verifies zero steady-state allocation with V8.
 - **`packages/gpu`** (`@kite/gpu`): Standalone allocation-free WebGPU immediate-mode UI (`Ui`, `style`, `styles`, `createRenderer`, `mount`, `FIT`/`GROW`/`START`/`CENTER`/`END`/`STRETCH`/`BETWEEN`/`DISABLED`/`SELECTED`/`AUTO`) — flat typed style bank, 2-pass flex layout, direct UTF-8 4-phase ClearType glyph emission, shadows and gradients, springs and layout animation without animation state ([Motion](#motion)), 1 instanced draw call when dirty, `0` frames/sec when idle. `Ui.frame()` throws if a draw leaves a `row()`/`col()` open or calls `end()` too often.
-- **`packages/compile`** (`@kite/compile`): a build step (Vite plugin) that compiles JSX components, CSS and `@cap` arrays into `@kite/gpu` and `@kite/mem` calls, and fails the build on anything that would allocate every frame or has no GPU equivalent yet. See [Writing JSX and CSS](#writing-jsx-and-css-kitecompile).
 - **`demo/`** and **`demo.html`**: five small UIs on one canvas (switches and checkboxes that set in one sweep, a form with a text field, a select, a slider and radios, a drag-to-reorder list, an animated chart, confetti, toasts and a bottom sheet) in about 430 lines, `demo/demo.ts`, laid out for a desktop window and for a phone. `npm run demo` packs it with the library into the one standalone file `demo.html`: open it in a browser with WebGPU. Its source is the page's source.
 - **`scripts/`**: `build-demo.ts`; `check-demo.ts` drives `demo.html` in headless Chrome over the DevTools Protocol (frames, idle, input, allocations); `heap-profile.ts` finds what allocates in a Node process through the inspector; `metrics.ts` counts lines and branches; `cdp.ts` is the dependency-free protocol client they share.
 
@@ -153,98 +157,6 @@ const response = await fetch("/api/accounts");
 load((await response.json()) as AccountRow[]);
 app.invalidate();                                 // state changed outside draw(): redraw once
 ```
-
-## Writing JSX and CSS (`@kite/compile`)
-
-Instead of calling the Ui and the Arena by hand, you can write components, a stylesheet and arrays the way you would
-for the DOM. A build step compiles them into the same calls as the examples above, so the output allocates nothing
-per frame. Anything that would allocate every frame, or that has no GPU equivalent yet, fails the build with its
-file, line and column.
-
-```ts
-// vite.config.ts
-import { defineConfig } from "vite";
-import { kite } from "@kite/compile/vite";
-export default defineConfig({ plugins: [kite()], optimizeDeps: { exclude: ["@kite/mem", "@kite/gpu", "@kite/compile"] } });
-```
-
-```ts
-// src/env.d.ts: JSX types for the supported elements and attributes (typecheck with --jsx preserve)
-/// <reference types="@kite/compile/jsx" />
-```
-
-```tsx
-// src/App.tsx
-import "./app.css";
-import { run } from "@kite/compile/runtime";
-
-interface Todo { title: string; done: boolean }
-/** @cap 500 */
-const todos: Todo[] = [{ title: "Try kite", done: false }];   // compiled to columns: no objects
-let openOnly = false;
-
-function Row({ todo }: { todo: Todo }) {
-  return (
-    <li class={todo.done ? "row done" : "row"} onClick={() => { todo.done = !todo.done; }}>
-      {todo.title}
-    </li>
-  );
-}
-
-export function App() {
-  const shown = todos.filter((t) => !openOnly || !t.done);   // a per-frame list of row indexes, not an array
-  return (
-    <ul class="list">
-      <li><button aria-pressed={openOnly} onClick={() => { openOnly = !openOnly; }}>Open only</button></li>
-      {shown.map((t) => <Row todo={t} />)}
-      <li class="muted">{todos.filter((t) => !t.done).length} left</li>
-    </ul>
-  );
-}
-
-run(document.querySelector("canvas")!, App);   // mount() with the fonts and page background the CSS uses
-```
-
-What it compiles to:
-
-| You write | Compiled to |
-|---|---|
-| Elements | `ui.col`/`ui.row` (from `display` and `flex-direction`), `ui.text`, `ui.button`; text inherits font and colour |
-| `function Row({ todo })`, `<Row todo={t} />` | `Row(ui, todo)`: no props objects |
-| `onClick={() => …}` | the handler's statements, inlined where the click is checked: no closure |
-| `{n}`, `{a} of {b}`, `{cond ? "a" : "b"}` | labels encoded once; numbers and strings written into the shared frame writer |
-| `class={cond ? "a b" : "c"}`, template literals of literals | styles resolved at build time for every combination, picked by index |
-| `disabled`, `aria-selected`, `aria-pressed` | `DISABLED`, `SELECTED` (styled by `[aria-selected="true"]` rules) |
-| `id="search"` | a stable numeric id: `ui.hitRect(id("search"), box)` positions a native input over it |
-| A stylesheet: cascade, `var()`, inheritance, `em`/`rem`, `:hover`, `:active` | `styles({ … })`, registered once |
-| `:root.dark { … }` | a theme: `setRootClass("dark", true)` rewrites every compiled style in place |
-| `/** @cap 500 */ const todos: Todo[]` | `defineTable(…).list()`: one typed array per field, text in a heap |
-| `number[]` or `boolean[]` with `@cap` | a `NumList` |
-| `push({…})`, `splice`, `sort((a, b) => …)`, `todos = todos.filter(…)` | in-place list operations; comparators and predicates become module functions |
-| `todos.filter(p)` in a component; `.filter(p).length` | a reused list of row indexes; a counting loop |
-| `t.title.toLowerCase().includes(q.toLowerCase())` | a byte search over the text column |
-| `todos.map(…)` in an event handler, e.g. to save | a plain copy of the list (events may allocate) |
-
-Rules the build enforces:
-
-- **Components run every frame.** Array and object literals, spreads, closures, string `+` and template strings
-  outside JSX, `new`, string methods that build strings and array methods that build arrays fail there: move them to
-  an event handler or to startup code. Helper functions a component calls aren't checked; `test-alloc` scripts are.
-- **Module arrays that change need a capacity:** `/** @cap N */` (or `/** @dynamic */` to keep a plain array). A
-  full list throws `RangeError: todos is full: raise its @cap`. `@store u8|u16|i32|u32|f32|f64` on a field (or on a
-  number list) picks its column type (default f64). JSDoc tags must start on their own line.
-- **List items are rows, not objects:** read and write their fields, compare them, pass them to a component prop
-  typed with the row type; `todos.indexOf(todo)` is the row. Passing one to another function fails the build.
-- **CSS without a GPU equivalent yet fails** with its position: margins, uneven padding or borders, `min-`/`max-`
-  sizes, `flex-wrap`, grid, `opacity`, shadows, gradients, transforms, transitions, `@media`, structural
-  pseudo-classes and sibling combinators. `kite({ css: "warn" })` turns these into warnings while migrating.
-- **Styles resolve per component:** selectors and inherited values see the component's own elements plus `html`,
-  `body` and `:root`, so theme with root classes and variables. Every stylesheet imported anywhere applies
-  everywhere, as in a browser.
-- **Native islands stay native:** `<input>`, `<textarea>`, `<select>` and `<dialog>` fail the build; draw a box with an
-  `id` and pin the element over it (`app.pin(element, id)`). Hooks, refs, children props and events
-  other than `onClick` aren't supported yet. `aria-*`, `role` and `title` are accepted and drawn as nothing until
-  screen-reader semantics land.
 
 ## Motion
 
@@ -472,6 +384,13 @@ appear there (`app.pin(textarea, caretId)`). For on-screen keyboards, see below.
   - Size the app to `visualViewport`.
   - Android keyboards send `input` events (keydown key "Unidentified"), not keys. Keep the text around the caret
     in the textarea and diff each `input` against it, so backspace and autocorrect have context.
+- **A page left in the background.** A phone takes the GPU device away from a page it has put aside, and GPU
+  processes crash. mount gets another device, draws the glyphs again and redraws, with nothing for you to do; if
+  you use `createRenderer()` yourself, make a new one when its `lost` promise settles.
+- **Phone GPUs.** Where the GPU has no dual-source blending, text is antialiased in grey, not per colour channel.
+  Desktop Chrome always has it, so that path goes unseen unless you hide the feature, as `demo:check` does.
+- **Widths.** The demo has three layouts: one column below 700 px, cards two across up to 1040 px (a tablet, a
+  phone on its side), and a grid that fills the window above that. `ui.width` in draw is all it takes.
 - **Fonts.** Every font is rasterized into one atlas, and 1.5× screens fill it fastest (see `UiOptions.fonts`).
   Register a few text sizes rather than many; the console warns when glyphs don't fit. For a text-size setting or
   pinch zoom, `setFonts(ui, scaledFonts)` rebuilds the atlas on the same GPU device.

@@ -128,5 +128,10 @@ Final message: concise summary of the top friction items and the log path.
 - A native element pinned over the canvas eats the touches that land on it, so the page can't be scrolled from
   there, and shows through anything the canvas draws over it. Keep it `pointer-events: none` until focused, and
   hide it (drawing its text on the canvas) under sheets and menus.
+- A code path the test machine's GPU never takes is an untested path: the shader for GPUs without dual-source
+  blending had a parse error (a blank canvas on such phones) that every check passed over, because desktop Chrome
+  always offers the feature. Hide adapter features before the page loads (`Page.addScriptToEvaluateOnNewDocument`)
+  and compare a screenshot; crash the GPU process (`Browser.crashGpuProcess`) to see a lost device. After that
+  crash the 2D canvas that holds the glyphs comes back blank, later than the device and not always with an event.
 - A/B cheaply: back up `packages/gpu/src`, hand-revert only the per-frame paths you changed, run 16 trials, restore.
   md-mobile's touch-scroll check fails ~1 run in 6 (30–50 B/iteration) with or without the round-4 changes.

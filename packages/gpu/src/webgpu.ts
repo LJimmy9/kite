@@ -5,6 +5,7 @@ type U = unknown;
 interface GB { destroy(): void }
 interface GT extends GB { createView(): U }
 interface GD {
+  lost: Promise<U>;
   queue: { writeBuffer(b: GB, o: number, d: BufferSource, s?: number, n?: number): void; copyExternalImageToTexture(s: U, d: U, z: [number, number]): void; submit(c: U[]): void };
   createShaderModule(d: U): U; createRenderPipeline(d: U): { getBindGroupLayout(i: number): U };
   createBuffer(d: U): GB; createTexture(d: U): GT; createBindGroup(d: U): U;
@@ -12,7 +13,11 @@ interface GD {
 }
 interface GN { requestAdapter(): Promise<{ features: ReadonlySet<string>; requestDevice(d?: U): Promise<GD> } | null>; getPreferredCanvasFormat(): string }
 
-export interface Renderer { render(viewW: number, viewH: number, dpr: number, clearColor?: number): void; destroy(): void }
+export interface Renderer {
+  render(viewW: number, viewH: number, dpr: number, clearColor?: number): void; destroy(): void;
+  /** Settles when the browser takes the GPU device away (a page left in the background on a phone, a GPU crash): make a new renderer then. */
+  readonly lost: Promise<unknown>;
+}
 interface MountHooks {
   /** Describes the whole UI; runs whenever the app is invalidated (never while idle). `ui.width`/`ui.height` give the canvas size. */
   readonly draw: (ui: Ui) => void;
@@ -80,12 +85,14 @@ export async function createRenderer(canvas: HTMLCanvasElement, ui: Ui): Promise
   const bgl = pipe.getBindGroupLayout(0), inn = ui[UI_INTERNAL];
   const mkB = (size: number, usage: number) => dev.createBuffer({ size, usage }), uBuf = mkB(UNIFORM_BYTES, 0x48);
   let qB = inn.f.byteLength, qBuf = mkB(qB, 0x88), uArr = new Float32Array(inn.quadBuffer, qB, 4);
+  uArr.fill(0);   // a second renderer for the same Ui (after a lost device) must send the view size again
   const wb = (b: GB, o: number, s: number, n: number) => q.writeBuffer(b, o, inn.quadBuffer, s, n);
   const clr = [0, 0, 0, 1];
   const att = { view: null as U, clearValue: clr, loadOp: "clear", storeOp: "store" }, pDesc = { colorAttachments: [att] }, cmds: [U] = [null];
   let tex: GT | null = null, bg: U = null, upV = 0, lc = -1, lcc = 0;
 
   return {
+    lost: dev.lost,
     render(w, h, dpr, cc = 0x0f1117ff) {
       inn.z(dpr);
       if (inn.V !== upV) {
@@ -113,7 +120,8 @@ export async function createRenderer(canvas: HTMLCanvasElement, ui: Ui): Promise
 }
 
 export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Promise<MountedApp> {
-  const ui = "ui" in opts ? opts.ui : new Ui(opts), ren = await createRenderer(canvas, ui);
+  const ui = "ui" in opts ? opts.ui : new Ui(opts);
+  let ren = await createRenderer(canvas, ui);
   const { draw, onFrame, onWheel, onKeyDown, onPointer } = opts, P = performance, inn = ui[UI_INTERNAL];
   const pins: { e: HTMLElement; i: number; b: Float32Array }[] = [], box = new Float32Array(4);
   let vw = 1, vh = 1, dpr = 1, dirty = 1, raf = 0, dead = 0, cur = 0, wake = 0;
@@ -148,6 +156,22 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     onFrame?.(P.now() - t0, q);
   };
   const inv = inn.Z = () => { if (!dead) { dirty = 1; raf ||= requestAnimationFrame(renderNow); } };
+  // A phone takes the GPU device from a page left in the background, and a GPU process can crash: without a new
+  // device the canvas would stay frozen until a reload. Try again every second until there is one.
+  const heal = (r: Renderer): void => {
+    r.lost.then(async () => {
+      while (!dead) try { heal(ren = await createRenderer(canvas, ui)); return ink(8); } catch { await new Promise(f => setTimeout(f, 1000)); }
+    });
+  };
+  // The canvas the glyphs are drawn on goes with the GPU process, and comes back some time after it, not always
+  // with an event: draw them again, and look, until they are there.
+  const ink = (tries: number): void => {
+    const a = inn.a, c = a.cv?.getContext("2d");
+    if (dead || !c) return;
+    a.rb(a.d); inn.V++; inv();
+    if (tries && !c.getImageData(0, 0, 256, 64).data.some(v => v > 0 && v < 255)) setTimeout(ink, 500, tries - 1);
+  };
+  heal(ren);
   const ac = new AbortController(), s = ac.signal;
   const on = <E extends Event>(k: string, f: (e: E) => void, t: EventTarget = canvas, p?: boolean) => t.addEventListener(k, f as EventListener, { signal: s, passive: !p });
   // The canvas takes every gesture itself. Unless its CSS already says how touches are handled, the browser must
@@ -221,6 +245,9 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     if (t === "INPUT" || t === "TEXTAREA" || t === "SELECT" || el?.isContentEditable) return;
     if (onKeyDown(e)) inv();
   }, self, true);
+  if (inn.a.cv) on<Event>("contextrestored", () => ink(8), inn.a.cv);
+  // A page coming back to the foreground draws once: a phone may have dropped what the canvas showed.
+  on<Event>("visibilitychange", () => { if (!document.hidden) inv(); }, document);
   const ro = new ResizeObserver(() => { sync(); inv(); });
   ro.observe(canvas); sync(); inn.z(dpr); renderNow();
   return {

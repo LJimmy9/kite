@@ -1,6 +1,21 @@
 {
   "name": "kite-monorepo",
   "version": "0.0.1",
+  "description": "Immediate-mode WebGPU UI toolkit for TypeScript with zero per-frame allocations",
+  "keywords": [
+    "webgpu",
+    "ui",
+    "gui",
+    "immediate-mode",
+    "canvas",
+    "typescript",
+    "zero-allocation",
+    "arena",
+    "typed-arrays",
+    "struct-of-arrays",
+    "animation",
+    "touch"
+  ],
   "private": true,
   "type": "module",
   "workspaces": [
@@ -16,6 +31,7 @@
   "devDependencies": {
     "@types/node": "^24.0.0",
     "typescript": "^7.0.2",
+    "@typescript/typescript6": "^6.0.2",
     "esbuild": "^0.25.12"
   }
 }

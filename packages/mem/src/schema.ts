@@ -156,7 +156,7 @@ export type TablePool<S extends TableSchema> = MultiRowView<S> & PoolControl;
 /**
  * The list half of a list(): rows 0 … length-1 in order, like a JS array of objects stored column by column.
  * Removing or inserting a row shifts the rows after it (their text moves with them). Field names must not clash
- * with these members. @kite/compile turns object arrays declared with `@cap` into these.
+ * with these members.
  */
 export interface ListControl {
   /** Row count, as a slot: `list.count[0]`. */
