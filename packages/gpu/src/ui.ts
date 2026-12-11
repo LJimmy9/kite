@@ -34,6 +34,9 @@ export interface StyleInput {
   /** Main-axis distribution of children (START, CENTER, END, BETWEEN). */ readonly justify?: number;
   /** Index into the `fonts` given to Ui/mount. */ readonly font?: number;
   /** Clip children to this node's box. */ readonly clip?: boolean;
+  /** `false`: text in this style can't be selected (an icon, a decoration). Text is selectable otherwise; a button's label never is. */
+  readonly select?: boolean;
+  /** 1 … 6: text in this style is a heading of that level to a screen reader. */ readonly heading?: number;
   /** Colours are 0xRRGGBBAA; 0 means none. */
   readonly bg?: number; readonly hoverBg?: number; readonly activeBg?: number; readonly selectedBg?: number;
   readonly border?: number; readonly hoverBorder?: number; readonly selectedBorder?: number;
@@ -59,26 +62,41 @@ export interface UiOptions {
    */
   readonly extraChars?: string;
   /**
-   * Starting capacities: nodes (each row/col/text/button/bar is one; default 256), quads (each glyph and painted box
-   * is one; default 2048) and interactive hit boxes (default 128). All three grow on demand (allocating once), so
-   * size them for your largest frame to keep steady state allocation-free. Clip containers are capped at 256 per
-   * frame; beyond that, further `clip` styles are ignored.
+   * Starting capacities: nodes (each row/col/text/button/bar is one; default 256) and quads (each glyph and painted
+   * box is one; default 2048). Both grow on demand (allocating once), so size them for your largest frame to keep
+   * steady state allocation-free. Clip containers are capped at 256 per frame; further `clip` styles are ignored.
    */
-  readonly maxNodes?: number; readonly maxQuads?: number; readonly maxHits?: number;
+  readonly maxNodes?: number; readonly maxQuads?: number;
   readonly rootStyle?: Style;
+  /** The colour behind selected text (default 0x3b82f670), and of the ring around the node the keyboard is on (0x93c5fdff). */
+  readonly selection?: number; readonly focusRing?: number;
 }
 export interface UiInternal {
   a: FontAtlas; readonly quadBuffer: ArrayBuffer; readonly f: Float32Array;
   readonly K: number; V: number; z(dpr: number): void; readonly B: Float64Array;
   /** Set by mount: draws a frame soon (invalidate()). The draggable id under a press; hovers what is under a still pointer. */
-  Z: (() => void) | null; readonly dg: number; readonly dh: number; h(): boolean; lf(): boolean; cs(): boolean;
+  Z: (() => void) | null; readonly dg: number; readonly dh: number; h(): boolean; lf(rest?: boolean): boolean; cs(): boolean;
+  /** Whether the pointer is over selectable text; selects the word (1) or the whole text (2) at the point last hit-tested. */
+  ot(): boolean; su(unit: number): boolean;
+  /**
+   * What the last frame showed, for the page's mirror of it (the Tab key, a screen reader): calls `see` for each
+   * node that can be pressed and each text outside one, in draw order, with the part of its box that shows in
+   * B[0…3] (x1, y1, x2, y2). `state`: 1 disabled, 2 selected, 4 a text, 8 a toggle, 16 one that is on, 32 nothing of
+   * it shows, 64 covered by something drawn later (a dialog's scrim), 128 a range() (value, min, max in B[4…6]), and
+   * from bit 8 a heading's level. `hash` is of its name, which nm(node) reads. `sy`: what say() was last given.
+   */
+  sem(see: (node: number, id: number, state: number, hash: number) => void): void; nm(node: number): string; sy: string;
 }
 export const UI_INTERNAL: unique symbol = Symbol("UiInternal");
 
-const F32 = Float32Array, I32 = Int32Array, U32 = Uint32Array, EMPTY = new Uint8Array(0);
+const F32 = Float32Array, I32 = Int32Array, U32 = Uint32Array, EMPTY = new Uint8Array(0), ONE = new F32(1);
 const MAX_DEPTH = 32, LAYOUT_UNDERFLOW = 1, LAYOUT_TOO_DEEP = 2;
 /** AUTO ids start here, above any id an app picks, and stay small integers for V8 (below 2^30). */
 const AUTO_BASE = 1 << 29;
+/** What is pressed while a press on text may become a selection: no node's id. */
+const TEXT = -2, DEC = new TextDecoder();
+/** A 30-bit hash of `n` bytes of `t` from `o`, continuing from `h`. */
+const hash = (h: number, t: Uint8Array, o: number, n: number) => { for (const e = o + n; o < e; o++) h = Math.imul(h ^ t[o]!, 0x1000193); return (h ^ n) & 0x3fffffff; };
 /** Scrolling lists tracked per frame (more are drawn but don't scroll themselves); wheel pixels per row. */
 const MAX_LISTS = 16, WHEEL_PX_PER_ROW = 32, NO_SLOT = new Uint32Array(1);
 
@@ -98,13 +116,14 @@ const MAX_LISTS = 16, WHEEL_PX_PER_ROW = 32, NO_SLOT = new Uint32Array(1);
 //    8  x             9  y              10  width          11  height
 //   12–15 (containers, set by l()): child count (placed children excluded), GROW children on the main axis, the
 //       other children's total main size, and whether any child grows on the cross axis.
+//   12–15 (text, set by R()): where its glyphs start (x), minus the frame's number if it can be selected, scratch.
 // Style records: 16 slots each in sf (Float32) / si (Int32), at offset id × 16.
 //    0  w   1  h   2  padX   3  padY   4  gap
 //    5  bits: align | justify << 2 | font << 4 | 0x1000 clip | 0x2000 grow w | 0x4000 grow h | 0x8000 paints a rect
 //    6  radius | border width << 16 (packRadiusBorder)
 //    7  bg   8  hoverBg   9  activeBg   10  selectedBg   11  border   12  hoverBorder   13  selectedBorder
 //   14  color   15  selectedColor
-//    5  also: 0x10000 has a shadow, 0x20000 has a gradient. Those live in sx (Int32), 4 slots per style at
+//    5  also: 0x40000 `select: false`, heading << 19, 0x10000 has a shadow, 0x20000 has a gradient. Those two live in sx (Int32), 4 slots per style at
 //       offset id × 4: gradient end colour, shadow colour, shadow blur | offset y << 8.
 // With axis k (0 col, 1 row), a container's main-axis slots are node 11 - k (size) and 9 - k (position), cross-axis
 // 10 + k and 8 + k; style main size 1 - k, cross size k, main padding 3 - k, cross padding 2 + k; main grow bit
@@ -113,7 +132,7 @@ const MAX_LISTS = 16, WHEEL_PX_PER_ROW = 32, NO_SLOT = new Uint32Array(1);
 //   The tag is clip index << 1 | QUAD_GLYPH, | 0x200 for a shadow (the border slot is its blur) and | 0x400 for a
 //   gradient (the border colour slot is its end colour).
 // Hit boxes: x1, y1, x2, y2 in H, with the id at the same index in D.
-// B (Float64 scratch): 0–3 the bounding box of all hit boxes; 4–6 the pen x, line y and colour E() continues from;
+// B (Float64 scratch): 0–3 the box vb() found (x1, y1, x2, y2; 0 alone: the distance ca() found); 4–6 the pen x, line y and colour E() continues from;
 //   7 the frame's time, 8 dt as draw sees it (0 on a second draw), 9–10 the pointer (-1: away), 11–12 where the
 //   press began, 13 the frame's real dt, 14–15 the duration and bounce st() uses (fractions passed as arguments
 //   would be boxed), 16 the time draw asked to be woken at (0: none), 17–18 the point being hit-tested,
@@ -121,12 +140,12 @@ const MAX_LISTS = 16, WHEEL_PX_PER_ROW = 32, NO_SLOT = new Uint32Array(1);
 //   20–21 how far the node dropped this frame was dragged.
 // Modifiers (mo, Float64): 6 slots each, in node order: node offset, type, then up to four values. Types: 0 alpha
 //   (0–255), 1 shift (dx, dy), 2 colour (high and low 16 bits), 3 glide (key, parent offset, ms, bounce), 4 size
-//   (w, h), 5 raise.
+//   (w, h), 5 raise, 6 label (start and length of its bytes, which are in ml[modifier index]), 7 range (value, min, max).
 // Motion table (open addressing; ak holds key + 1, 0 = empty; af the frame that last used the entry): 6 Float64 per
 //   entry in av. spring(): value, velocity. glide(): offset x, velocity x, offset y, velocity y, then the node's
 //   last position inside its parent (x, y). An entry not used during a frame starts over.
 // Glyph records (FontAtlas): advance, x offset, y offset, w, h, atlas position; 8 slots per (code point, subpixel
-// phase). Record 264 is "!" (33 × 8) in a font without subpixel phases.
+// phase).
 
 let stCnt = 0, sf = new F32(1024), si = new I32(sf.buffer), sx = new I32(256);
 /**
@@ -143,7 +162,7 @@ export function style(s: StyleInput = {}, id: number = stCnt++): Style {
   // Slot by slot (no temporary arrays), so rewriting a style per frame allocates nothing.
   const { w = 0, h = 0, pad: p = 0, padX = p, padY = p, gap = 0, borderWidth: bw = 0 } = s, f = sf, n = si;
   f[o] = w; f[o + 1] = h; f[o + 2] = padX; f[o + 3] = padY; f[o + 4] = gap;
-  n[o + 5] = (s.align! & 3) | ((s.justify! & 3) << 2) | ((s.font! & 255) << 4) | (s.clip ? 0x1000 : 0) | (w === -1 ? 0x2000 : 0) | (h === -1 ? 0x4000 : 0);
+  n[o + 5] = (s.align! & 3) | ((s.justify! & 3) << 2) | ((s.font! & 255) << 4) | (s.clip ? 0x1000 : 0) | (w === -1 ? 0x2000 : 0) | (h === -1 ? 0x4000 : 0) | (s.select === false ? 0x40000 : 0) | ((s.heading! & 7) << 19);
   n[o + 6] = packRadiusBorder(s.radius!, bw);
   n[o + 7] = s.bg!; n[o + 8] = s.hoverBg!; n[o + 9] = s.activeBg!; n[o + 10] = s.selectedBg!;
   n[o + 11] = s.border!; n[o + 12] = s.hoverBorder!; n[o + 13] = s.selectedBorder!;
@@ -173,6 +192,8 @@ const fade = (c: number, a: number) => (c & ~255) | (((c & 255) * a) >> 8);
 /** The channel at bit `s` of colours `a` and `b`, mixed `t` / 255 of the way from `a` to `b`. */
 const ch = (a: number, b: number, t: number, s: number) => ((((a >>> s) & 255) * (255 - t) + ((b >>> s) & 255) * t + 127) / 255) | 0;
 const TAU = 6.283185307179586;
+/** The bytes a Bytes holds, and where its text starts in them. */
+const bytesOf = (t: Bytes) => t instanceof Uint8Array ? t : t.data, startOf = (t: Bytes) => t instanceof Uint8Array ? 0 : t.offset ?? 0;
 
 /**
  * An immediate-mode UI: each frame, draw() describes the whole tree (row/col/end, text, button, bar); Ui lays it out
@@ -181,15 +202,13 @@ const TAU = 6.283185307179586;
 export class Ui {
   // Private names are one or two letters because property names survive minification. Legend:
   //   a  font atlas            r  root style             quadBuffer  quads, 16 bytes of uniforms, then clip rects
-  //   f/u/f6  quads as Float32/Int32/Float64              c  clip rects (x, y, w, h)
+  //   f/u  quads as Float32/Int32                         c  clip rects (x, y, w, h)
   //   F/I  node records (layout above)                    T  text bytes per node
   //   H  hit boxes (x1, y1, x2, y2)   D  hit ids          B  scratch (layout above)
   //   S  stack of open container offsets                  e  stack depth     P  innermost open container
-  //   M  bit per depth: open container is interactive     L  1 while no interactive node is inside another
   //   N  node count    Q  quad count    C  hit count      K  clip count
   //   V  bumped when the quad buffer or font atlas is replaced, so the renderer rebuilds its GPU resources
-  //   v/p/k  hovered/pressed/clicked id   d  pointer down  x/X  last hit index/id
-  //   p0…p3  hovered box: pointer moves inside it skip hit testing (p2 = -1: none)
+  //   v/p/k  hovered/pressed/clicked id   d  pointer down
   //   y  a click was handled this frame, so draw again
   //   oQ  the quad buffer overflowed while encoding       lb  row()/col()/end() balance errors (LAYOUT_*)
   //   ai  next AUTO id (draw order)    sc  scroll lists this frame: container sn, slot ss, largest value sm,
@@ -202,60 +221,47 @@ export class Ui {
   //   dl/dn  held nodes drawn (draggables, toggles): pairs of id and info (hold ms | 0x10000 toggle | 0x20000 on)
   //   dg/dh  the one pressed and its info   dm  its hold began (it is dragged; a sweep is on)   dk  dropped this frame
   //   tm/sp  toggles a sweep reached since the last draw   pv  what it sets them to
-  // Methods: w build, l measure, R lay out + encode, E encode glyphs (slow path), n/o add node/container,
-  // j "was id clicked", g pointer update, gN/gQ grow nodes/quads, z set device pixel ratio, am add modifier,
-  // q motion entry for a key, gA rebuild the motion table, st spring step, h hover what is under the pointer.
-  declare private a: FontAtlas; declare private r: Style; declare private quadBuffer: ArrayBuffer;
-  declare private f: Float32Array; declare private u: Int32Array; declare private f6: Float64Array; declare private c: Float32Array;
-  declare private F: Float32Array; declare private I: Int32Array;
-  declare private H: Float32Array; declare private D: Uint32Array; declare private S: Int32Array;
-  declare private B: Float64Array; declare private T: Uint8Array[];
-  declare private v: number; declare private p: number; declare private k: number; declare private d: number;
-  declare private N: number; declare private Q: number; declare private C: number; declare private K: number;
-  declare private e: number; declare private P: number; declare private y: number; declare private V: number;
-  declare private M: number; declare private L: number; declare private x: number; declare private X: number;
-  declare private p0: number; declare private p1: number; declare private p2: number; declare private p3: number;
-  declare private oQ: number; declare private lb: number;
-  declare private ai: number; declare private sc: number; declare private wa: number;
-  declare private W: number; declare private G: number;
-  declare private A: number; declare private fc: number; declare private Z: (() => void) | null; declare private pd: number;
-  declare private mo: Float64Array; declare private mn: number; declare private as: Float64Array; declare private rl: Int32Array;
-  declare private ak: Int32Array; declare private af: Int32Array; declare private av: Float64Array; declare private ac: number;
-  declare private aK: Int32Array; declare private aF: Int32Array; declare private aV: Float64Array;
-  declare private dl: Int32Array; declare private dn: number; declare private dg: number; declare private dm: number; declare private dk: number;
-  declare private dh: number; declare private pv: number; declare private tm: Int32Array; declare private sp: number;
-  declare private sn: Int32Array; declare private sr: Int32Array; declare private sm: Uint32Array; declare private ss: Uint32Array[];
-  declare readonly [UI_INTERNAL]: UiInternal;
+  //   se  the selection: its anchor and far end (node, byte), then the same two in reading order (a node of 0: none)
+  //   cb  the byte ca() found                              co  colours: the selection's, the focus ring's
+  //   ra/rf  the bytes its two ends were made on: when a frame draws other text in their place, it is let go
+  //   ax/an  what the frame showed that a mirror of it holds (sem()): pairs of a node and the hit count before it
+  //   ml  the bytes of label()s, by modifier   fo  the focused id   rv  the keyboard has just arrived on it   sy  say()'s text
+  // Methods: w build, l measure, R lay out + encode, E encode glyphs, n/o add node/container, j "was id clicked",
+  // g pointer update, gN/gQ grow nodes/quads, z set device pixel ratio, am add modifier, q motion entry for a key,
+  // gA rebuild the motion table, st spring step, h hover what is under the pointer, ca the text position nearest a
+  // point, sx move the selection's end, su select a unit, ot pointer over text, vb the visible part of a node's box,
+  // le the last node of a subtree (down its last children), tx the text of a range of nodes, fm a node's modifier
+  // of one type (6 label(), 7 range()) or -1, sa the scrollSlot() list before list i whose container a node is in, or -1.
+  declare private a: FontAtlas; declare private r: Style; declare private co: Int32Array;
+  private quadBuffer = new ArrayBuffer(0); private f = new F32(0); private u = new I32(0); private c = new F32(0);
+  private F = new F32(0); private I = new I32(0); private H = new F32(0); private D = new U32(0); private T: Uint8Array[] = []; private ax = new I32(0);
+  private S = new I32(32); private B = new Float64Array(22); private rl = new I32(32); private Z: (() => void) | null = null;
+  private mo = new Float64Array(192); private as = new Float64Array(72); private dl = new I32(32); private tm = new I32(16); private se = new I32(8);
+  private ak = new I32(0); private af = new I32(0); private av = new Float64Array(0); private aK = new I32(0); private aF = new I32(0); private aV = new Float64Array(0);
+  private sn = new I32(MAX_LISTS); private sr = new I32(MAX_LISTS); private sm = new U32(MAX_LISTS); private ss = new Array<Uint32Array>(MAX_LISTS).fill(NO_SLOT);
+  private v = 0; private p = 0; private k = 0; private d = 0; private N = 0; private Q = 0; private C = 0; private K = 1; private e = 0; private P = 0; private y = 0;
+  private V = 0; private oQ = 0; private lb = 0; private ai = 0; private sc = 0; private wa = 0; private W = 0; private G = 0; private A = 0; private fc = 0; private pd = 0;
+  private mn = 0; private ac = 0; private dn = 0; private dg = 0; private dm = 0; private dk = 0; private dh = 0; private pv = 0; private sp = 0; private cb = 0; private an = 0;
+  private fo = 0; private rv = 0; private sy = ""; private ra: Uint8Array | undefined = undefined; private rf: Uint8Array | undefined = undefined; private ml: Uint8Array[] = [];
+  /** Springs and glides arrive at once: set from the system's "reduce motion" setting by mount(). */
+  still = false;
+  readonly [UI_INTERNAL] = this as unknown as UiInternal;
   constructor(o: UiOptions) {
-    const { maxNodes: mN = 256, maxQuads: mQ = 2048, maxHits: mH = 128, rootStyle: rSt = S_ROOT, fonts, extraChars } = o;
-    const qB = mQ * QUAD_BYTES, qF = mQ << 3, buf = new ArrayBuffer(qB + 16 + MAX_CLIPS * 16), nf = new F32(mN << 4);
-    this.a = FontAtlas.create(fonts, (globalThis as { devicePixelRatio?: number }).devicePixelRatio || 1, extraChars); this.r = rSt; this.quadBuffer = buf;
-    this.f = new F32(buf, 0, qF); this.u = new I32(buf, 0, qF); this.f6 = new Float64Array(buf, 0, qF >> 1);
-    this.c = new F32(buf, qB + 16, MAX_CLIPS * 4);
-    this.F = nf; this.I = new I32(nf.buffer); this.H = new F32(mH << 2); this.D = new U32(mH); this.S = new I32(32);
-    this.B = new Float64Array(22); this.B[19] = 1; this.rl = new I32(32); this.B[9] = this.B[10] = -1; this.T = new Array<Uint8Array>(mN).fill(EMPTY);
-    this.mo = new Float64Array(192); this.as = new Float64Array(72); this.dl = new I32(32); this.tm = new I32(16);
-    this.ak = this.aK = this.af = this.aF = new I32(0); this.av = this.aV = new Float64Array(0); this.Z = null;
-    this.A = this.fc = this.pd = this.mn = this.ac = this.dn = this.dg = this.dm = this.dk = this.dh = this.pv = this.sp = 0;
-    this.sn = new I32(MAX_LISTS); this.sr = new I32(MAX_LISTS); this.sm = new U32(MAX_LISTS); this.ss = new Array<Uint32Array>(MAX_LISTS).fill(NO_SLOT);
-    this.v = this.p = this.k = this.d = this.N = this.Q = this.C = this.e = this.P = this.y = this.M = this.X = this.p0 = this.p1 = this.p3 = this.oQ = this.lb = 0;
-    this.ai = this.sc = this.wa = this.W = this.G = 0;
-    this.K = this.V = this.L = 1; this.x = this.p2 = -1;
-    this[UI_INTERNAL] = this as unknown as UiInternal;
+    this.a = FontAtlas.create(o.fonts, (globalThis as { devicePixelRatio?: number }).devicePixelRatio || 1, o.extraChars); this.r = o.rootStyle ?? S_ROOT;
+    this.co = new I32([o.selection ?? 0x3b82f670, o.focusRing ?? 0x93c5fdff]); this.B[19] = 1; this.B[9] = this.B[10] = -1;
+    this.gN(o.maxNodes ?? 256); this.gQ(o.maxQuads ?? 2048);
   }
 
-  private gN() {
-    const old = this.T.length, cap = old << 1, nf = new F32(cap << 4);
-    nf.set(this.F); this.F = nf; this.I = new I32(nf.buffer);
-    this.T.length = cap; this.T.fill(EMPTY, old);
+  /** Room for `cap` nodes (twice what there was, unless given), and for their hit boxes: a frame has at most one per node. */
+  private gN(cap = this.T.length << 1) {
+    const old = this.T.length, nf = new F32(cap << 4), hf = new F32(cap << 2), hd = new U32(cap);
+    nf.set(this.F); hf.set(this.H); hd.set(this.D); this.F = nf; this.I = new I32(nf.buffer); this.H = hf; this.D = hd;
+    this.T.length = cap; this.T.fill(EMPTY, old); this.ax = new I32(cap << 1);
   }
-
-  private gQ() {
-    const mQ = (this.f.length >>> 3) << 1, qB = mQ * QUAD_BYTES, qF = mQ << 3;
-    const buf = new ArrayBuffer(qB + 16 + MAX_CLIPS * 16);
-    this.quadBuffer = buf; this.f = new F32(buf, 0, qF); this.u = new I32(buf, 0, qF);
-    this.f6 = new Float64Array(buf, 0, qF >> 1); this.c = new F32(buf, qB + 16, MAX_CLIPS * 4);
-    this.V++;
+  /** A quad buffer for `mQ` quads (twice what there was, unless given). */
+  private gQ(mQ = (this.f.length >>> 3) << 1) {
+    const qB = mQ * QUAD_BYTES, qF = mQ << 3, buf = this.quadBuffer = new ArrayBuffer(qB + 16 + MAX_CLIPS * 16);
+    this.f = new F32(buf, 0, qF); this.u = new I32(buf, 0, qF); this.c = new F32(buf, qB + 16, MAX_CLIPS * 4); this.V++;
   }
 
   get hoveredId() { return this.v; }
@@ -312,63 +318,68 @@ export class Ui {
   invalidate() { this.Z?.(); }
   private z(d: number) { if (this.a.d !== d) { this.a.rb(d); this.V++; } }
 
+  /**
+   * The node the keyboard is on (0: none), drawn with a ring around it. mount() moves it with Tab, and Enter and
+   * Space click it. Set it to move there yourself (into a dialog as it opens); read it to give that node keys of
+   * its own (the arrows on a slider).
+   */
+  get focusedId() { return this.fo; }
+  set focusedId(id: number) { if (id !== this.fo) { this.fo = id; this.rv = 1; this.Z?.(); } }
+  /** Clicks node `id` as a press and release on it would, on the next frame: what Enter does, and a screen reader. */
+  click(id: number) { this.k = this.dg = id; this.sb(); this.dg = 0; this.Z?.(); }
+
   /** The id of the topmost interactive node at (x, y) in the last frame, or 0. */
   hitTest(x: number, y: number): number { const b = this.B; b[17] = x; b[18] = y; return this.ht(); }
-  // The point travels in B[17..18], not as arguments: a pointer between two pixels is a fractional number, and
-  // those are boxed on their way into a call that isn't inlined.
-  private ht(): number {
-    const idx = this.x, hc = this.C, hf = this.H, hb = this.B, x = hb[17]!, y = hb[18]!;
-    let stop = 0;
-    if (idx >= 0) {
-      const p = idx << 2;
-      if (x >= hf[p]! && x <= hf[p + 2]! && y >= hf[p + 1]! && y <= hf[p + 3]!) {
-        if (this.L || idx === hc - 1) return this.X;
-        stop = idx + 1;
-      }
-    }
-    if (!stop && (!hc || x < hb[0]! || x > hb[2]! || y < hb[1]! || y > hb[3]!)) return 0;
-    for (let i = hc; --i >= stop; ) {
+  private ht(): number { const i = this.hx(); return i < 0 ? 0 : this.D[i]!; }
+  // The index of the topmost hit box at the point in B[17..18], or -1. The point is not passed as arguments: a
+  // pointer between two pixels is a fractional number, and those are boxed on their way into a call that isn't inlined.
+  private hx(): number {
+    const hf = this.H, b = this.B, x = b[17]!, y = b[18]!;
+    for (let i = this.C; i--; ) {
       const p = i << 2;
-      if (x >= hf[p]! && x <= hf[p + 2]! && y >= hf[p + 1]! && y <= hf[p + 3]!) return this.x = i, this.X = this.D[i]!;
+      if (x >= hf[p]! && x <= hf[p + 2]! && y >= hf[p + 1]! && y <= hf[p + 3]!) return i;
     }
-    return stop ? this.X : 0;
+    return -1;
   }
 
   /** Writes the visible part (inside any clip containers) of interactive node `id`'s box in the last frame into `out` as [x, y, width, height]; false if not drawn or clipped away. */
   hitRect(id: number, out: Float32Array): boolean {
-    const hId = this.D, hf = this.H;
-    for (let i = this.C; i--; ) {
-      if (hId[i] === id) {
-        const p = i << 2, x = hf[p]!, y = hf[p + 1]!;
-        out[0] = x; out[1] = y; out[2] = hf[p + 2]! - x; out[3] = hf[p + 3]! - y;
-        return true;
-      }
-    }
-    return false;
+    const i = this.C ? this.D.lastIndexOf(id, this.C - 1) : -1, hf = this.H, p = i << 2;
+    if (i >= 0) { out[0] = hf[p]!; out[1] = hf[p + 1]!; out[2] = hf[p + 2]! - hf[p]!; out[3] = hf[p + 3]! - hf[p + 1]!; }
+    return i >= 0;
   }
 
   /**
    * Feeds pointer input (x, y < 0 means the pointer left). Returns true when hover, press or click changed.
    * `pointer(-1, -1, false)` also cancels a press without a click, e.g. when a long-press or pinch takes over.
+   * A press on text that is then dragged selects it; with `extend` (the Shift key) the press itself extends the
+   * selection to where it lands.
    */
-  pointer(x: number, y: number, down: boolean): boolean {
+  pointer(x: number, y: number, down: boolean, extend = false): boolean {
     // A move redraws when draw read the pointer's position.
     const b = this.B, moved = this.pd > 0 && (x !== b[9] || y !== b[10]);
-    if (!down && x >= this.p0 && x <= this.p2 && y >= this.p1 && y <= this.p3) { b[9] = x; b[10] = y; return moved; }
     b[17] = x; b[18] = y;
-    return this.g(down) || moved;
+    return this.g(down, extend) || moved;
   }
 
   /** Hovers whatever is under the pointer now, after a frame moved things under it; true when that changed. */
-  private h(): boolean { const b = this.B; b[17] = b[9]!; b[18] = b[10]!; return b[9]! >= 0 && this.g(this.d > 0); }
+  private h(): boolean { const b = this.B; b[17] = b[9]!; b[18] = b[10]!; return b[9]! >= 0 && this.g(this.d > 0, false); }
 
   /** The pointer is at B[17..18] with the button `down`: updates hover, press, click and drag. */
-  private g(down: boolean): boolean {
+  private g(down: boolean, extend: boolean): boolean {
     const b = this.B, wasHovered = this.v, wasPressed = this.p, x = b[17]!, y = b[18]!;
     let hit = x < 0 || y < 0 ? 0 : this.ht(), dragged = 0;
     if (down && !this.d) {
       this.p = hit; b[11] = x; b[12] = y; this.dm = this.dg = this.dh = 0;
       for (let l = this.dl, i = this.dn << 1; hit && (i -= 2) >= 0; ) if (l[i] === hit) { this.dg = hit; this.dh = l[i + 1]!; }
+      const s = this.se, had = s[4] !== s[6] || s[5] !== s[7], no = this.dg ? 0 : this.ca();
+      if (no && !b[0]) {
+        // On text: dragged from here, it is selected (a finger rests on it first, so that its swipes still scroll).
+        // The press puts the selection's anchor here, or with Shift its far end, and what was selected is let go.
+        this.dg = TEXT; this.dh = 450 | 0x40000; extend &&= s[0]! > 0;
+        if (extend) { this.dm = 1; this.p = 0; }
+        this.sx(no, this.cb, !extend); dragged = +(had || extend);
+      } else if (!hit && had) { s.fill(0); dragged = 1; }
     } else if (!down && this.d) {
       // A drag ends as a drop, never a click. A toggle that was only tapped is swept alone.
       // The drop's distance is kept apart: a lifted finger's pointer leaves before the drop's frame is drawn.
@@ -381,7 +392,8 @@ export class Ui {
       if (dx * dx + dy * dy > 16) this.lf();
       if (this.dm && (x !== px || y !== py)) {
         dragged = 1;
-        if (this.dh & 0x10000) {
+        if (this.dg === TEXT) { b[17] = x; b[18] = y; const no = this.ca(); if (no) this.sx(no, this.cb, false); }
+        else if (this.dh & 0x10000) {
           // A sweep reaches every toggle between the last position and this one, in steps of 8 px or less, so a
           // fast one skips none.
           const n = ((Math.sqrt((x - px) * (x - px) + (y - py) * (y - py)) / 8) | 0) + 1;
@@ -392,26 +404,138 @@ export class Ui {
         }
       }
     }
-    // While something is dragged it stays the hovered node, whatever the pointer passes over.
-    if (this.dg) hit = this.dg;
+    // While something is dragged it stays the hovered node, whatever the pointer passes over; while text is
+    // selected, nothing is hovered.
+    if (this.dg > 0) hit = this.dg; else if (this.dm) hit = 0;
     b[9] = x; b[10] = y;
     this.d = down ? 1 : 0; this.v = hit;
-    // Remember the hovered box so moves inside it can skip hit testing, unless boxes may overlap it.
-    if (!down && !this.k && hit && (this.L || this.x === this.C - 1)) {
-      const p = this.x << 2, hf = this.H, x1 = hf[p]!, y1 = hf[p + 1]!;
-      this.p0 = x1 > 0 ? x1 : 0; this.p1 = y1 > 0 ? y1 : 0; this.p2 = hf[p + 2]!; this.p3 = hf[p + 3]!;
-    } else this.p2 = -1;
     return hit !== wasHovered || this.p !== wasPressed || (this.k | this.dk | dragged) !== 0;
   }
 
   /**
-   * The hold on the pressed node begins, by movement or because its host says the finger has rested long enough:
-   * from here on it is dragged or, a toggle, flipped, with a sweep under way. False if there is nothing to begin.
+   * The hold on the pressed node begins, by movement or because its host says the finger has rested long enough
+   * (`rest`): from here on it is dragged or, a toggle, flipped, with a sweep under way. Text is selected from where
+   * it was pressed, starting with the word a finger rested on. False if there is nothing to begin.
    */
-  private lf(): boolean {
+  private lf(rest = false): boolean {
+    const b = this.B;
     if (!this.dg || this.dm) return false;
-    this.dm = 1; this.sb();
+    this.dm = 1;
+    if (this.dg > 0) this.sb(); else { this.p = 0; b[17] = b[11]!; b[18] = b[12]!; if (rest) this.su(1); }
     return true;
+  }
+  /**
+   * The text position nearest the point in B[17…18]: returns the node of the selectable text drawn in the last frame
+   * that is closest (above and below count before left and right; 0: there is none), and leaves the byte in `cb`
+   * and the distance in B[0] (0: the point is on the text's box).
+   */
+  private ca(): number {
+    const { F: nf, I: ni, B: b, a: at } = this, x = b[17]!, y = b[18]!, mark = -this.fc;
+    let best = 0, d = 1e18;
+    for (let no = this.N << 4; (no -= 16) > 0; ) {
+      // Only the part inside its clip can be pointed at.
+      if ((ni[no]! & 7) !== 3 || ni[no + 13] !== mark || !this.vb(no)) continue;
+      const e = (y < b[1]! ? b[1]! - y : y > b[3]! ? y - b[3]! : 0) * 4096 + (x < b[0]! ? b[0]! - x : x > b[2]! ? x - b[2]! : 0);
+      if (e < d) { d = e; best = no; }
+    }
+    b[0] = d;
+    if (best) {
+      const o = ni[best + 5]!, f = (si[((ni[best]! >>> 4) & 0xffff0) + 5]! >>> 4) & 255;
+      this.cb = at.mi(f, this.T[best >> 4]!, o, ni[best + 6]!, nf, best + 14, (x - nf[best + 12]!) * at.d) - o;
+    }
+    return best;
+  }
+  /** Writes the part of node `no`'s box inside its clip to B[0…3] (x1, y1, x2, y2); false if none of it is. */
+  private vb(no: number): boolean {
+    const nf = this.F, cl = this.c, b = this.B, p = (this.I[no]! >>> 24) << 2, l = nf[no + 8]!, t = nf[no + 9]!, r = l + nf[no + 10]!, u = t + nf[no + 11]!;
+    b[0] = l > cl[p]! ? l : cl[p]!; b[1] = t > cl[p + 1]! ? t : cl[p + 1]!;
+    b[2] = r < cl[p]! + cl[p + 2]! ? r : cl[p]! + cl[p + 2]!; b[3] = u < cl[p + 1]! + cl[p + 3]! ? u : cl[p + 1]! + cl[p + 3]!;
+    return b[2]! >= b[0]! && b[3]! >= b[1]!;
+  }
+  private le(no: number): number { const ni = this.I; while ((ni[no]! & 7) < 2 && ni[no + 3]) no = ni[no + 3]!; return no; }
+  /** Moves the selection's far end to `byte` of text node `no`, and with `anchor` its near end too; keeps se[4…7] in reading order. */
+  private sx(no: number, byte: number, anchor: boolean) {
+    const s = this.se;
+    if (anchor) { s[0] = no; s[1] = byte; this.ra = this.T[no >> 4]; }
+    const a = s[0]!, ab = s[1]!, fwd = a < no || (a === no && ab <= byte);
+    s[2] = no; s[3] = byte; this.rf = this.T[no >> 4]; s[4] = fwd ? a : no; s[5] = fwd ? ab : byte; s[6] = fwd ? no : a; s[7] = fwd ? byte : ab;
+  }
+  /**
+   * Selects the word (`unit` 1) or the whole text (2) at the point in B[17…18], if that is the text the last press
+   * landed on: a double or triple click, a finger's rest. False if it is not.
+   */
+  private su(unit: number): boolean {
+    const no = this.ca(), ni = this.I, t = this.T[no >> 4]!, o = ni[no + 5]!, n = ni[no + 6]!;
+    let from = unit > 1 ? 0 : this.cb, to = unit > 1 ? n : from;
+    if (!no || this.B[0]! > 0 || no !== this.se[0]) return false;
+    // A word: letters, digits, "_", "'" and anything beyond ASCII, on either side of the caret.
+    const word = (c: number) => c > 127 || (c > 47 && c < 58) || ((c | 32) > 96 && (c | 32) < 123) || c === 95 || c === 39;
+    if (unit < 2) { while (from > 0 && word(t[o + from - 1]!)) from--; while (to < n && word(t[o + to]!)) to++; }
+    this.sx(no, from, true); this.sx(no, to, false);
+    return true;
+  }
+  private ot(): boolean { const b = this.B; b[17] = b[9]!; b[18] = b[10]!; return b[9]! >= 0 && this.ca() > 0 && !b[0]; }
+  /** Whether any text is selected. */
+  get hasSelection() { const s = this.se; return s[4] !== s[6] || s[5] !== s[7]; }
+  /** Selects all the text that can be selected (mount does on Ctrl/Cmd+A). */
+  selectAll() { this.sx(16, 0, true); this.sx(0x3fffffff, 0x3fffffff, false); this.Z?.(); }
+  /** Lets the selection go. */
+  deselect() { this.se.fill(0); this.Z?.(); }
+  /**
+   * The selected text as a string ("" when there is none), for the clipboard: mount copies it on Ctrl/Cmd+C, and a
+   * Copy button of your own can pass it to `navigator.clipboard.writeText()` (pressing a button doesn't deselect).
+   * Texts on one line are joined by a tab where there is space between them, and lines by "\n" unless the line
+   * before ends in a space, as lines wrapped by breakLines() do: a paragraph comes out as one line.
+   */
+  selectedText(): string { const s = this.se; return this.tx(s[4]!, s[5]!, s[6]!, s[7]!, 3); }
+  /** The text of nodes `s0` (from byte `b0`) to `s1` (up to byte `b1`): what can be selected, and with `kinds` 4 button labels too. */
+  private tx(s0: number, b0: number, s1: number, b1: number, kinds: number): string {
+    // Inside draw (a Copy button's click), what was drawn is still the frame before: the one the selection was made on.
+    const { F: nf, I: ni } = this, mark = (this.e ? 1 : 0) - this.fc, end = (this.e ? this.T.length : this.N) << 4;
+    let out = "", last = 0, c = 0;
+    for (let no = s0; no <= s1 && no < end; no += 16) {
+      const kind = ni[no]! & 7;
+      if (kind < 3 || kind > kinds || (kind < 4 && ni[no + 13] !== mark)) continue;
+      const o = ni[no + 5]!, n = ni[no + 6]!, from = no === s0 && b0 < n ? b0 : no === s0 ? n : 0, to = no === s1 && b1 < n ? b1 : n;
+      if (to <= from) continue;
+      const t = this.T[no >> 4]!, sameLine = last > 0 && nf[no + 9]! < nf[last + 9]! + nf[last + 11]! && nf[last + 9]! < nf[no + 9]! + nf[no + 11]!;
+      if (last) out += sameLine ? (nf[no + 12]! - nf[last + 12]! - nf[last + 7]! > 2 ? "\t" : "") : c === 32 || c === 10 ? "" : "\n";
+      out += DEC.decode(t.subarray(o + from, o + to)); last = no; c = t[o + to - 1]!;
+    }
+    return out;
+  }
+  private sem(see: (node: number, id: number, state: number, hash: number) => void) {
+    const { ax, I: ni, T, mo, B: b } = this, mark = -this.fc;
+    for (let k = 0, ctl = 0, until = 0, box = -1, past = 0; k < this.an; k += 2) {
+      const no = ax[k]!, kind = ni[no]! & 7, last = this.le(no), id = kind === 3 ? 0 : ni[no + 1]! >>> 0, lab = this.fm(no, 6), rg = this.fm(no, 7), info = this.ti(id);
+      // Text inside something that can be pressed is that thing's name. One with an empty label() is left out.
+      if (kind === 3 ? no > ctl && no < until : lab >= 0 && !mo[lab + 3]) continue;
+      if (kind !== 3) { ctl = no; until = last + 16; }
+      let st = kind === 3 ? 4 | ((si[((ni[no]! >>> 4) & 0xffff0) + 5]! >> 11) & 0x700) : ((ni[no]! >>> 3) & 3) | (info ? ((info >> 13) & 16) | 8 : 0), h = 0;
+      let own = ax[k + 1]! - (st & 5 ? 1 : 0); if (rg >= 0) { st |= 128; b[4] = mo[rg + 2]!; b[5] = mo[rg + 3]!; b[6] = mo[rg + 4]!; }
+      if (lab >= 0) h = hash(h, this.ml[lab / 6]!, mo[lab + 2]!, mo[lab + 3]!);
+      else for (let n = no; n <= last; n += 16) { const c = ni[n]! & 7; if (c === 4 || (c === 3 && ni[n + 13] === mark)) h = hash(h, T[n >> 4]!, ni[n + 5]!, ni[n + 6]!); }
+      if (!this.vb(no)) {
+        // None of it shows. Inside what scrolls itself it is there all the same, for a screen reader to read and the keyboard
+        // to land on (R() then scrolls to it), with that container's box: what covers it is drawn after all that is in there.
+        const i = this.sa(no, this.sc), p = this.sn[i]!;
+        if (i < 0 || !this.vb(p)) st |= 32;
+        else if (box !== (box = p)) { const end = this.le(p); for (past = k; past < this.an && ax[past]! > p && ax[past]! <= end; ) past += 2; }
+        own = (past < this.an ? ax[past + 1]! : this.C) - 1;
+      }
+      if (!(st & 32)) {
+        // Covered: at its middle and at its corner, the topmost hit box is one drawn after its own.
+        b[17] = (b[0]! + b[2]!) / 2; b[18] = (b[1]! + b[3]!) / 2;
+        if (this.hx() > own) { b[17] = b[0]! + 1; b[18] = b[1]! + 1; if (this.hx() > own) st |= 64; }
+      }
+      see(no, id, st, h);
+    }
+  }
+  private fm(no: number, type: number): number { const mo = this.mo; for (let i = 0; i < this.mn && mo[i]! <= no; i += 6) if (mo[i] === no && mo[i + 1] === type) return i; return -1; }
+  private sa(no: number, i: number): number { while (i-- && (this.sr[i] || this.sn[i]! >= no || this.le(this.sn[i]!) < no)); return i; }
+  private nm(no: number): string {
+    const lab = this.fm(no, 6), mo = this.mo;
+    return lab < 0 ? this.tx(no, 0, this.le(no), 1 << 30, 4) : DEC.decode(this.ml[lab / 6]!.subarray(mo[lab + 2]!, mo[lab + 2]! + mo[lab + 3]!));
   }
   /** Whether anything under the point the press began at can scroll: if nothing can, a swipe there is no scroll. */
   private cs(): boolean {
@@ -452,8 +576,7 @@ export class Ui {
     const idx = this.N; if (idx >= this.T.length) this.gN();
     this.N = idx + 1; const p = idx << 4, ni = this.I, parent = this.P, last = ni[parent + 3]!;
     ni[p] = kind | (((id ? 4 : 0) | flags) << 3) | (s << 8);
-    if (id) { ni[p + 1] = id; if (!(flags & 1) && this.M) this.L = 0; }
-    ni[p + 4] = 0;
+    ni[p + 1] = id; ni[p + 4] = 0;
     if (!last) ni[parent + 2] = p; else ni[last + 4] = p; ni[parent + 3] = p;
     return p;
   }
@@ -465,25 +588,16 @@ export class Ui {
   private o(kind: number, s: Style, id: number, flags: number): boolean {
     if (id === AUTO) id = AUTO_BASE + this.ai++;
     const p = this.n(kind, s, id, flags);
-    if (p >= 0) {
-      this.I[p + 2] = this.I[p + 3] = 0; this.F[p + 7] = 0;
-      if (this.e < MAX_DEPTH) { if (id && !(flags & 1)) this.M |= 1 << this.e; this.S[this.e++] = this.P; this.P = p; }
-      else this.lb |= LAYOUT_TOO_DEEP;
-    }
+    this.I[p + 2] = this.I[p + 3] = 0; this.F[p + 7] = 0;
+    if (this.e < MAX_DEPTH) { this.S[this.e++] = this.P; this.P = p; } else this.lb |= LAYOUT_TOO_DEEP;
     return this.j(id, flags);
   }
 
   /** Text bytes for node `p`: stores the buffer, start and length of `src` (after `offset`, at most `length`). */
   private setText(p: number, src: Bytes, offset: number, length: number | undefined) {
-    const ni = this.I;
-    let data: Uint8Array, start = offset;
-    if (src instanceof Uint8Array) data = src;
-    else {
-      if (typeof src === "string") throw TypeError("Ui: text must be Bytes (labels, staticBytes or fmt), not a string");
-      data = src.data; start += src.offset ?? 0;
-    }
-    const n = length === undefined ? src.length - offset : length;
-    this.T[p >> 4] = data; ni[p + 5] = start; ni[p + 6] = n > 0 ? n : 0;
+    const whole = src instanceof Uint8Array, n = length === undefined ? src.length - offset : length;
+    if (typeof src === "string") throw TypeError("Ui: text must be Bytes (labels, staticBytes or fmt), not a string");
+    this.T[p >> 4] = whole ? src : src.data; this.I[p + 5] = whole ? offset : offset + (src.offset ?? 0); this.I[p + 6] = n > 0 ? n : 0;
   }
 
   /**
@@ -519,12 +633,11 @@ export class Ui {
    */
   place(x: number, y: number) {
     const p = this.P, nf = this.F;
-    this.I[p]! |= 64; nf[p + 5] = x; nf[p + 6] = y; this.L = 0;
+    this.I[p]! |= 64; nf[p + 5] = x; nf[p + 6] = y;
   }
   /** Closes the innermost open row() or col(). */
   end() {
-    if (this.e > 1) { this.P = this.S[--this.e]!; this.M &= ~(1 << this.e); }
-    else this.lb |= LAYOUT_UNDERFLOW;
+    if (this.e > 1) this.P = this.S[--this.e]!; else this.lb |= LAYOUT_UNDERFLOW;
   }
 
   // Modifiers change the node added last: a row() or col() right after opening it, or the text(), bar() or
@@ -546,7 +659,7 @@ export class Ui {
    * Moves the node added last, and everything inside it, by (dx, dy) pixels from where layout put it, without
    * moving anything else: a slide, a shake, a lift on hover, a drag.
    */
-  shift(dx: number, dy: number) { this.am(1, dx, dy, 0, 0); this.L = 0; }
+  shift(dx: number, dy: number) { this.am(1, dx, dy, 0, 0); }
   /**
    * Paints the node added last in `rgba` instead of its style's colour: the background of a row, col, bar or
    * button, the glyphs of a text. With `to` and `t` (0 … 255) the colour is the mix `t` / 255 of the way from
@@ -571,7 +684,21 @@ export class Ui {
    * surroundings from wherever it is in the tree: a row being dragged, a menu under its button, a tooltip.
    * Several raised nodes stack in draw order.
    */
-  raise() { this.am(5, 0, 0, 0, 0); this.L = 0; }
+  raise() { this.am(5, 0, 0, 0, 0); }
+  /**
+   * Names the node added last for a screen reader, when the text inside it doesn't: a switch beside its caption, a
+   * slider, a button that is an icon. (Text styled `select: false` is no name either.) An empty label keeps the
+   * node from the keyboard and the screen reader, which read the text inside it as text: for what is pressed only
+   * in passing (a scrim, a sheet that can be dragged) and has its controls as nodes of their own.
+   */
+  label(text: Bytes, offset = 0, length?: number) {
+    this.ml[this.mn / 6] = bytesOf(text);
+    this.am(6, offset + startOf(text), length ?? text.length - offset, 0, 0);
+  }
+  /** Tells a screen reader that the node added last is a slider at `value` of `min` … `max`. Its keys are yours: see focusedId. */
+  range(value: number, min: number, max: number) { this.am(7, value, min, max, 0); }
+  /** Has a screen reader say `text` now (a toast, what a press led to): nothing is announced just for being drawn. */
+  say(text: Bytes, offset = 0, length?: number) { const o = offset + startOf(text); this.sy = DEC.decode(bytesOf(text).subarray(o, o + (length ?? text.length - offset))); this.Z?.(); }
   /**
    * Animates the node added last (and everything inside it) to wherever it is laid out: when its position inside
    * its parent differs from the previous frame's, it travels there over about `ms` milliseconds instead of jumping.
@@ -583,7 +710,7 @@ export class Ui {
    */
   glide(key: number, ms = 250, bounce = 0) {
     const p = this.P;
-    this.am(3, key, (this.N - 1) << 4 === p ? this.S[this.e - 1]! : p, ms, bounce); this.L = 0;
+    this.am(3, key, (this.N - 1) << 4 === p ? this.S[this.e - 1]! : p, ms, bounce);
   }
 
   /** The motion table index for `key` of a spring (`type` 0) or a glide (1), adding an entry (frame -2: never used) when there is none. */
@@ -713,8 +840,7 @@ export class Ui {
   button(id: number | Bytes, label: Bytes | Style, style?: Style | Flags, flags: Flags = 0, offset = 0, length?: number): boolean {
     if (typeof id !== "number") return this.button(AUTO, id, label as Style, style as Flags | undefined);
     if (id === AUTO) id = AUTO_BASE + this.ai++;
-    const p = this.n(4, style as Style, id, flags as number);
-    if (p >= 0) this.setText(p, label as Bytes, offset, length);
+    this.setText(this.n(4, style as Style, id, flags as number), label as Bytes, offset, length);
     return this.j(id, flags as number);
   }
 
@@ -726,7 +852,7 @@ export class Ui {
   bar(width: number, height: number, style: Style, id = 0, flags: Flags = 0): boolean {
     if (id === AUTO) id = AUTO_BASE + this.ai++;
     const p = this.n(2, style, id, flags as number);
-    if (p >= 0) { this.F[p + 10] = width; this.F[p + 11] = height; }
+    this.F[p + 10] = width; this.F[p + 11] = height;
     return this.j(id, flags as number);
   }
 
@@ -736,7 +862,7 @@ export class Ui {
    */
   sprite(x: number, y: number, width: number, height: number, style: Style) {
     const p = this.n(2, style, 0, 8), nf = this.F;
-    nf[p + 5] = x; nf[p + 6] = y; nf[p + 10] = width; nf[p + 11] = height; this.L = 0;
+    nf[p + 5] = x; nf[p + 6] = y; nf[p + 10] = width; nf[p + 11] = height;
   }
 
   /**
@@ -791,9 +917,7 @@ export class Ui {
    */
   measure(font: number, text: Bytes, offset = 0, length?: number): number {
     const n = length === undefined ? text.length - offset : length;
-    if (n <= 0) return 0;
-    const data = text instanceof Uint8Array ? text : text.data, start = text instanceof Uint8Array ? offset : offset + (text.offset ?? 0);
-    return this.a.measureUtf8(font, data, start, n);
+    return n > 0 ? (this.a.mi(font, bytesOf(text), offset + startOf(text), n, ONE, 0), ONE[0]!) : 0;
   }
 
   /** Line height of `font` in CSS pixels: FontSpec.lineHeight if set, else a whole number derived from the font's metrics. */
@@ -810,12 +934,14 @@ export class Ui {
   frame(width: number, height: number, dpr: number, draw: (ui: Ui) => void, now?: number): number {
     // `+now` keeps the time a float in both branches (a default parameter would box it, 16 bytes a frame).
     const b = this.B, t = now === undefined ? b[7]! + 16.67 : +now, dt = t - b[7]!;
-    b[7] = t; b[8] = b[13] = (dt > 100 || dt < 0 ? 16.67 : dt) * b[19]!; b[16] = this.A = 0; this.fc++;
+    b[7] = t; b[8] = (dt > 100 || dt < 0 ? 16.67 : dt) * b[19]!; b[13] = this.still ? 1e6 : b[8]; b[16] = this.A = 0; this.fc++;
     if (this.ac > this.ak.length >> 1) this.gA();
     this.W = width; this.G = height; this.z(dpr);
     try { this.w(draw); } finally { this.k = this.dk = this.sp = 0; }
     // Draw again after a click or drop, or after the atlas gained characters (so draw's measure() calls see them).
     if (this.m() || this.y) { b[8] = 0; this.w(draw); }
+    const s = this.se, T = this.T;
+    if (s[0] && (T[s[0] >> 4] !== this.ra || T[s[2]! >> 4] !== this.rf)) s.fill(0);
     this.l(); if (this.m()) this.l();
     for (let tries = 0; tries < 4; tries++) {
       this.oQ = 0; this.R(width, height);
@@ -835,11 +961,11 @@ export class Ui {
   /** Runs `draw` to build the node tree, starting from an empty root, and checks row()/col()/end() balance. */
   private w(draw: (ui: Ui) => void) {
     // Reset the root (node 0): no children, the root style.
-    this.B[16] = 0; this.N = this.e = this.L = 1; this.P = this.M = this.y = this.lb = this.ai = this.sc = this.mn = this.dn = this.pd = this.I[2] = this.I[3] = this.I[4] = this.S[0] = this.F[7] = 0;
+    this.B[16] = 0; this.N = this.e = 1; this.P = this.y = this.lb = this.ai = this.sc = this.mn = this.dn = this.pd = this.I[2] = this.I[3] = this.I[4] = this.S[0] = this.F[7] = 0;
     this.I[0] = this.r << 8;
     draw(this);
     const open = this.e - 1, errors = this.lb;
-    this.e = this.P = this.M = 0;
+    this.e = this.P = 0;
     if (open || errors) {
       throw Error(errors & LAYOUT_TOO_DEEP ? `Ui: row()/col() nested deeper than ${MAX_DEPTH - 1} levels`
         : errors & LAYOUT_UNDERFLOW ? "Ui: end() called with no open row()/col()"
@@ -849,26 +975,16 @@ export class Ui {
 
   /** Measure pass, children before parents (reverse build order): sets each node's width and height (slots 10, 11). */
   private l() {
-    const { a: at, F: nf, I: ni, T: tB, mo } = this, lh = at.lh, mono = at.ma, sF = sf, sI = si;
+    const { a: at, F: nf, I: ni, T: tB, mo } = this, lh = at.lh, sF = sf, sI = si;
     // mc/nx: the last modifier not yet passed, and its node (modifiers are in node order; this loop runs backwards).
     let mc = this.mn - 6, nx = mc < 0 ? -1 : mo[mc]!;
     for (let i = this.N; i--; ) {
       const no = i << 4, m = ni[no]!, kind = m & 7, so = (m >>> 4) & ~15, sw = sF[so]!, sh = sF[so + 1]!;
       if (kind >= 3) {
         const sm = sI[so + 5]!, f = (sm >>> 4) & 255;
-        // Fixed-width, start-aligned text never needs its own width.
-        if (sw > 0 && kind === 3 && !(sm & 3)) nf[no + 10] = sw;
-        else {
-          const len = ni[no + 6]!;
-          if (len > 0) {
-            const b = tB[i]!, off = ni[no + 5]!, end = (off + len) | 0, ma = mono[f]!;
-            // Monospace fonts measure printable ASCII (32–127) as length × advance; anything else goes to the atlas.
-            let bad = ma > 0 ? 0 : -1;
-            if (!bad) for (let j = off; j < end; j++) { const c = b[j]!; bad |= (c - 32) | (127 - c); }
-            if (bad >= 0) nf[no + 7] = len * ma; else at.mi(f, b, off, len, nf, no + 7);
-          } else nf[no + 7] = 0;
-          nf[no + 10] = sw > 0 ? sw : nf[no + 7]! + sF[so + 2]! * 2;
-        }
+        // Fixed-width, start-aligned text never needs its own width: its box's stands in for it.
+        if (sw > 0 && kind === 3 && !(sm & 3)) nf[no + 7] = (nf[no + 10] = sw) - sF[so + 2]! * 2;
+        else { at.mi(f, tB[i]!, ni[no + 5]!, ni[no + 6]!, nf, no + 7); nf[no + 10] = sw > 0 ? sw : nf[no + 7]! + sF[so + 2]! * 2; }
         nf[no + 11] = sh > 0 ? sh : lh[f]! + sF[so + 3]! * 2;
       } else if (kind === 2) {
         if (nf[no + 10]! < 0) nf[no + 10] = sw > 0 ? sw : sF[so + 2]! * 2;
@@ -898,8 +1014,8 @@ export class Ui {
   }
 
   /**
-   * Slow-path glyph encoding for bytes [j, end) of `b` in font `f`: UTF-8, kerning, subpixel positions. Continues
-   * from the pen state in B and returns the next quad offset.
+   * Encodes the glyphs of bytes [j, end) of `b` in font `f`: UTF-8, kerning, subpixel positions. Continues from
+   * the pen state in B and returns the next quad offset.
    */
   private E(b: Uint8Array, j: number, end: number, f: number, tag: number, qO: number): number {
     const { a: at, f: qf, u: qi, B: hb } = this, g = at.g, gu = at.gu, fontBase = at.fo[f]!, kern = at.kern;
@@ -929,18 +1045,17 @@ export class Ui {
 
   /** Layout + encode pass, parents before children: positions each node's children, then emits its quads. */
   private R(vw: number, vh: number) {
-    const { a: at, F: nf, I: ni, f: qf, u: qi, f6: q6, c: cl, T: tB, v: hovered, p: pressed, N: count, B: hb } = this;
-    const ag = at.g, fo = at.fo, fast = at.ff, lh = at.lh, maxQ = qf.length, dpr = at.d, inv = at.id, sF = sf, sI = si, sX = sx;
-    const { mo, mn, as: fades, fc: frameNo } = this;
+    const { a: at, F: nf, I: ni, f: qf, u: qi, c: cl, T: tB, v: hovered, p: pressed, N: count, B: hb } = this;
+    const lh = at.lh, maxQ = qf.length, dpr = at.d, inv = at.id, sF = sf, sI = si, sX = sx;
+    const { mo, mn, as: fades, fc: frameNo, se, ax, fo: focus } = this, s0 = se[4]!, b0 = se[5]!, s1 = se[6]!, b1 = se[7]!;
     // Raised subtrees are skipped where they stand and encoded afterwards, one layer each: [lo, hi) is the range of
     // nodes being encoded, layer -1 the tree itself.
     let raised = this.rl, layers = 0, layer = -1, lo = 0, hi = count;
-    let hf = this.H, hId = this.D, qO = 0, hitCount = 0, clipCount = 1, xMin = 1e9, yMin = 1e9, xMax = -1e9, yMax = -1e9;
+    const hf = this.H, hId = this.D;
+    let qO = 0, hitCount = 0, clipCount = 1, an = 0, ring = 0;
     // Modifiers: mc is the next one (they are in node order); al the opacity in force (0 … 256) until node fadeEnd,
     // with the scopes around it stacked in `fades`; ev the next node at which either changes.
     let mc = 0, sp = 0, al = 256, fadeEnd = 1e9, ev = mn ? mo[0]! : 1e9;
-    // The fast glyph path's template (W/H, colour/atlas, radius/tag as three Float64 words) and what it was built for.
-    let lastFont = -1, lastColor = 0, lastTag = 0, w1 = 0, w2 = 0, w3 = 0;
     // The root fills the viewport, and clip rect 0 (x, y, w, h) is the viewport.
     nf[8] = nf[9] = cl[0] = cl[1] = 0; nf[10] = cl[2] = vw; nf[11] = cl[3] = vh;
 
@@ -955,9 +1070,9 @@ export class Ui {
         for (; no >= fadeEnd; fadeEnd = fades[sp + 1]!) al = fades[sp -= 2]!;
         for (; mc < mn && mo[mc] === no; mc += 6) {
           const type = mo[mc + 1]!, a = mo[mc + 2]!, b = mo[mc + 3]!;
-          if (!type || type > 4) {
-            // alpha() and raise() cover this node's subtree; its end is found by following last children down.
-            let last = no; while ((ni[last]! & 7) < 2 && ni[last + 3]) last = ni[last + 3]!;
+          if (!type || type === 5) {
+            // alpha() and raise() cover this node's subtree.
+            const last = this.le(no);
             if (!type) { if (sp < 70) { fades[sp] = al; fades[sp + 1] = fadeEnd; sp += 2; al = (al * a / 255 + .5) | 0; fadeEnd = last + 16; } }
             else if (layer < 0) {
               // raise(): remember the subtree and go on after it. Inside a layer, it is already on top.
@@ -992,22 +1107,16 @@ export class Ui {
       let drawY = y, isHovered = false, isPressed = false, disabled = 0, selected = 0;
       if (flags) {
         disabled = flags & 1; selected = flags & 2;
+        if ((flags & 4) && al) { ax[an] = no; ax[an + 1] = hitCount; an += 2; }
         if (!disabled && (flags & 4) && al) {
           const id = ni[no + 1]! >>> 0;
+          if (id === focus) ring = no;
           isHovered = hovered === id; if ((isPressed = pressed === id)) drawY = y + 1;
-          // Only the visible part takes clicks: clip the box to the inherited clip rect (content scrolled or
-          // overflowing out of a clip container can't sit on top of what is drawn there).
+          // Only the part inside its clip takes clicks (content scrolled or overflowing out of a clip container
+          // can't sit on top of what is drawn there). As vb(), inline: a call here costs a tenth of a scrolled frame.
           const cp = clip << 2, cx = cl[cp]!, cy = cl[cp + 1]!, cr = cx + cl[cp + 2]!, cb = cy + cl[cp + 3]!;
           const x1 = x > cx ? x : cx, y1 = y > cy ? y : cy, x2 = x + w < cr ? x + w : cr, y2 = y + h < cb ? y + h : cb;
-          if (x2 >= x1 && y2 >= y1) {
-            if (hitCount === hId.length) {
-              const nh = new F32((hitCount + 8) << 3), nd = new U32((hitCount + 8) << 1);
-              nh.set(hf); nd.set(hId); this.H = hf = nh; this.D = hId = nd;
-            }
-            const ho = hitCount << 2;
-            hId[hitCount++] = id; hf[ho + 3] = y2; hf[ho + 2] = x2; hf[ho + 1] = y1; hf[ho] = x1;
-            if (x1 < xMin) xMin = x1; if (y1 < yMin) yMin = y1; if (x2 > xMax) xMax = x2; if (y2 > yMax) yMax = y2;
-          }
+          if (x2 >= x1 && y2 >= y1) { const ho = hitCount << 2; hId[hitCount++] = id; hf[ho + 3] = y2; hf[ho + 2] = x2; hf[ho + 1] = y1; hf[ho] = x1; }
         }
       }
 
@@ -1068,34 +1177,22 @@ export class Ui {
           // Skip text wholly outside its clip rect (the GPU would clip every glyph); a line height of margin covers
           // overhangs. Sideways-scrolled code and off-screen rows cost no quads.
           const lf = lh[f]!, cp = clip << 2, cx = cl[cp]!, cy = cl[cp + 1]!, top = drawY + (h - lf) * .5;
+          // Text that can be selected says so, and where its glyphs start, for ca() and selectedText().
+          nf[no + 12] = tx;
+          if (kind === 3) { ni[no + 13] = sm & 0x40000 ? 0 : -frameNo; if (!(sm & 0x40000)) { ax[an] = no; ax[an + 1] = hitCount; an += 2; } }
           if (tx + nf[no + 7]! + lf < cx || tx - lf > cx + cl[cp + 2]! || top + lf * 2 < cy || top - lf > cy + cl[cp + 3]!) continue;
-          // Glyph y is snapped to whole device pixels.
-          const tag = QUAD_GLYPH | (clip << 1), ly = top * dpr, lyC = (ly >= 0 ? (ly + .5) | 0 : Math.round(ly) | 0) * inv;
-          let pen = tx * dpr + .5;
-          // Fast path for "fast" fonts (the canvas-less fallback: one box glyph for all printable ASCII) when the text is
-          // all visible ASCII (33–127): every quad is the same template, so only x and y are written per glyph.
-          if (fast[f] && pen >= .5) {
-            let o2 = qO >> 1; const oEnd = o2 + (len << 2);
-            if (oEnd <= q6.length) {
-              let bad = 0;
-              for (let j = tOff; j < tEnd; j++) { const c = b[j]!; bad |= (c - 33) | (127 - c); }
-              if (bad >= 0) {
-                const g0 = fo[f]! + 264, adv = ag[g0]!, gy = lyC + ag[g0 + 2]!;
-                if (f !== lastFont || color !== lastColor || tag !== lastTag) {
-                  lastFont = f; lastColor = color; lastTag = tag;
-                  qf[qO + 2] = ag[g0 + 3]!; qf[qO + 3] = ag[g0 + 4]!;
-                  qi[qO + 4] = color; qi[qO + 5] = qi[qO + 6] = 0; qi[qO + 7] = tag;
-                  w1 = q6[o2 + 1]!; w2 = q6[o2 + 2]!; w3 = q6[o2 + 3]!;
-                }
-                for (; o2 < oEnd; o2 += 4, qO += 8, pen += adv) {
-                  q6[o2 + 3] = w3; q6[o2 + 2] = w2; q6[o2 + 1] = w1;
-                  qf[qO + 1] = gy; qf[qO] = (pen | 0) * inv;
-                }
-                continue;
-              }
+          if (no >= s0 && no <= s1 && ni[no + 13] === -frameNo) {
+            // The selected part of this text: one box behind its glyphs.
+            const from = no > s0 ? 0 : b0 < len ? b0 : len, to = no === s1 && b1 < len ? b1 : len;
+            if (to > from && qO < maxQ) {
+              at.mi(f, b, tOff, from, nf, no + 14); at.mi(f, b, tOff, to, nf, no + 15);
+              qf[qO + 3] = lf; qf[qO + 2] = nf[no + 15]! - nf[no + 14]!; qf[qO + 1] = top; qf[qO] = tx + nf[no + 14]!;
+              qi[qO + 7] = clip << 1; qi[qO + 6] = 8; qi[qO + 5] = 0; qi[qO + 4] = fade(this.co[0]!, al); qO += 8;
             }
           }
-          hb[4] = pen - .5; hb[5] = lyC; hb[6] = color; qO = this.E(b, tOff, tEnd, f, tag, qO);
+          // Glyph y is snapped to whole device pixels.
+          const tag = QUAD_GLYPH | (clip << 1), ly = top * dpr, lyC = (ly >= 0 ? (ly + .5) | 0 : Math.round(ly) | 0) * inv;
+          hb[4] = tx * dpr; hb[5] = lyC; hb[6] = color; qO = this.E(b, tOff, tEnd, f, tag, qO);
         }
         continue;
       }
@@ -1112,12 +1209,9 @@ export class Ui {
       let free = innerMain - fixedMain; if (free < 0) free = 0;
       if (meta & 128) {
         // scrollSlot(slot): clamp the slot to the overflow, now that the container's size is known.
-        const over = fixedMain - innerMain, max = over > 0 ? Math.ceil(over) : 0;
-        for (let s = this.sc; s--; ) {
-          if (this.sn[s] !== no) continue;
-          const slot = this.ss[s]!; if (slot[0]! > max) slot[0] = max;
-          this.sm[s] = max; nf[no + 7] = slot[0]!; break;
-        }
+        const over = fixedMain - innerMain, max = over > 0 ? Math.ceil(over) : 0, s = this.sn.lastIndexOf(no, this.sc - 1), slot = this.ss[s]!;
+        if (slot[0]! > max) slot[0] = max;
+        this.sm[s] = max; nf[no + 7] = slot[0]!;
       }
       // Free space goes to GROW children; without any, BETWEEN (3) spreads it into the gaps and CENTER/END shift the start.
       const growSize = growKids ? free / growKids : 0, step = !growKids && justify === 3 && kids > 1 ? gap + free / (kids - 1) : gap;
@@ -1152,8 +1246,19 @@ export class Ui {
       ni[raised[r]!]! &= 0xffffff; ev = raised[r]!;
     }
 
-    this.Q = qO >>> 3; this.C = hitCount; this.K = clipCount; this.x = this.p2 = -1;
-    if (hitCount) { hb[0] = xMin; hb[1] = yMin; hb[2] = xMax; hb[3] = yMax; }
+    // The keyboard has just arrived on the focused node: whatever scrolls itself around it scrolls until all of it
+    // shows (or, of one too tall, its top) with 8 px to spare, and the next frame looks again.
+    if (ring && this.rv && !(this.rv = 0)) for (let i = this.sc; (i = this.sa(ring, i)) >= 0; ) {
+      const p = this.sn[i]!, k = 9 - (ni[p]! & 7), slot = this.ss[i]!, at = slot[0]!, up = nf[ring + k]! - nf[p + k]! - 8, down = up + 16 + nf[ring + k + 2]! - nf[p + k + 2]!;
+      slot[0] = Math.max(0, Math.min(this.sm[i]!, at + (up < 0 ? up : down > 0 ? Math.min(up, down) : 0)));
+      if (slot[0] !== at) this.rv = this.A = 1;
+    }
+    if (ring && this.vb(ring) && qO < maxQ) {
+      // The focus ring: around the part of the focused node that shows, over everything, 2 px wide.
+      qf[qO + 3] = hb[3]! - hb[1]! + 4; qf[qO + 2] = hb[2]! - hb[0]! + 4; qf[qO + 1] = hb[1]! - 2; qf[qO] = hb[0]! - 2;
+      qi[qO + 7] = 0; qi[qO + 6] = ((sI[((ni[ring]! >>> 4) & 0xffff0) + 6]! & 0xffff) + 8) | 0x80000; qi[qO + 5] = this.co[1]!; qi[qO + 4] = 0; qO += 8;
+    }
+    this.Q = qO >>> 3; this.C = hitCount; this.K = clipCount; this.an = an;
   }
 }
 
@@ -1175,7 +1280,7 @@ export function setFonts(ui: Ui, fonts: readonly FontSpec[], extraChars?: string
  * exceed out.length (only that many are written), so a first call can size the array.
  */
 export function breakLines(ui: Ui, font: number, text: Bytes, width: number, out: Uint32Array, offset = 0, length?: number): number {
-  const a = ui[UI_INTERNAL].a, raw = text instanceof Uint8Array, b = raw ? text : text.data, base = raw ? 0 : text.offset ?? 0;
+  const a = ui[UI_INTERNAL].a, b = bytesOf(text), base = startOf(text);
   const adv = a.advances, ab = font * a.stride, kb = a.kernBase[font]!, kern = a.kern, max = width * a.d, cap = out.length;
   const end = base + offset + (length ?? text.length - offset);
   // ls: line start, brk: just after the line's last space; w: line width, word: width since that space (device px).

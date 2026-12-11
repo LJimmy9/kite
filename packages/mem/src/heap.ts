@@ -1,6 +1,6 @@
 // Shared indirected UTF-8 slab with 4-byte handles and zero-alloc compaction.
 import { pos, type Arena } from "./arena.ts";
-import { sortByU32 } from "./collections.ts";
+import { sortByKey } from "./collections.ts";
 import { type FixedString, decodeUtf8, encodeUtf8Into } from "./text.ts";
 
 const FREE = -1 >>> 0;
@@ -54,7 +54,7 @@ export class TextHeap {
     const { h, o, l, s, b } = this;
     let n = 0, w = 0;
     for (let i = 1; i < h[3]; i++) if (l[i] !== FREE && l[i]) s[n++] = i;
-    sortByU32(s, n, o);
+    sortByKey(s, n, o);
     for (let i = 0; i < n; i++) { const id = s[i]!, of = o[id]!, ln = l[id]!; b.copyWithin(w, of, of + ln); o[id] = w; w += ln; }
     h[0] = w; h[1] = 0;
   }

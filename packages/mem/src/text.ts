@@ -1,18 +1,10 @@
-// Arena-backed UTF-8 text: FixedString, staticBytes, UTF-8 codecs, and compileFormat.
+// Arena-backed UTF-8 text: FixedString, staticBytes and UTF-8 codecs.
 import { pos, type Arena, type Slot } from "./arena.ts";
 
 const enc = /* @__PURE__ */ (() => new TextEncoder())();
 const dec = /* @__PURE__ */ (() => new TextDecoder())();
-const P16 = /* @__PURE__ */ (() => {
-  const p = new Uint16Array(100);
-  for (let i = 0; i < 100; i++) p[i] = (48 + ((i / 10) | 0)) | ((48 + (i % 10)) << 8);
-  return p;
-})();
-const L4 = /* @__PURE__ */ (() => {
-  const l = new Uint32Array(10000);
-  for (let i = 0; i < 100; i++) for (let j = 0; j < 100; j++) l[i * 100 + j] = P16[i]! | (P16[j]! << 16);
-  return l;
-})();
+/** The two digits of 0 … 99, side by side. */
+const D2 = /* @__PURE__ */ (() => { const t = new Uint8Array(200); for (let i = 0; i < 200; i++) t[i] = 48 + (i & 1 ? (i >> 1) % 10 : (i / 20) | 0); return t; })();
 
 /**
  * UTF-8 text without a JS string: a whole Uint8Array, or `length` bytes of `data` starting at `offset` (default 0).
@@ -58,30 +50,19 @@ export function encodeUtf8Into(s: string, d: Uint8Array | null, off: number, lim
   return o - off;
 }
 
-export function writeU32TruncBuf(b: Uint8Array, cap: number, v: number, n: number): number {
-  const s = "" + v, k = cap - n < s.length ? cap - n : s.length;
-  for (let i = 0; i < k; i++) b[n + i] = s.charCodeAt(i);
-  return n + k;
-}
-
-const w4 = (dv: DataView, p: number, v: number): number => {
-  if (v < 10) return dv.setUint8(p, 48 + v), p + 1;
-  if (v < 100) return dv.setUint16(p, P16[v]!, true), p + 2;
-  if (v < 1e3) { const q = (v * 5243) >>> 19; return dv.setUint8(p, 48 + q), dv.setUint16(p + 1, P16[v - q * 100]!, true), p + 3; }
-  return dv.setUint32(p, L4[v]!, true), p + 4;
-};
-
-export function writeU32SmiDV(dv: DataView, p: number, v: number): number {
-  if (v < 1e4) return w4(dv, p, v);
-  const h = (v / 1e4) | 0;
-  p = w4(dv, p, h);
-  return dv.setUint32(p, L4[v - h * 1e4]!, true), p + 4;
-}
-
-export function writeU32BigDV(dv: DataView, p: number, t: number, r: number): number {
-  const m = (r / 1e4) | 0;
-  t < 10 ? dv.setUint8(p++, 48 + t) : (dv.setUint16(p, P16[t]!, true), (p += 2));
-  return dv.setUint32(p, L4[m]!, true), dv.setUint32(p + 4, L4[r - m * 1e4]!, true), p + 8;
+/**
+ * Writes hi × 10^8 + lo in decimal into `d` at `p`, two digits at a time; digits past the end of `d` are dropped.
+ * Returns where the next byte goes. (Two parts, each a small integer: a whole u32 passed into a call may be boxed.)
+ */
+export function writeU32(d: Uint8Array, p: number, hi: number, lo: number): number {
+  let v = lo | 0;
+  const n = hi ? 8 : v < 10 ? 1 : v < 100 ? 2 : v < 1e3 ? 3 : v < 1e4 ? 4 : v < 1e5 ? 5 : v < 1e6 ? 6 : v < 1e7 ? 7 : 8;
+  if (hi) { if (hi > 9) d[p++] = D2[hi << 1]!; d[p++] = D2[(hi << 1) + 1]!; }
+  const e = p + n;
+  if (e > d.length) { for (let i = e; i-- > p; v = (v / 10) | 0) if (i < d.length) d[i] = 48 + v % 10; return d.length; }
+  for (let i = e; i > p + 1; ) { const q = (v / 100) | 0, r = (v - q * 100) << 1; d[--i] = D2[r + 1]!; d[--i] = D2[r]!; v = q; }
+  if (n & 1) d[p] = 48 + v;
+  return e;
 }
 
 /**
@@ -92,13 +73,10 @@ export class FixedString {
   /** @internal The length slot; use `length`, `clear()`, `popChar()`. */
   declare readonly _len: Slot<Uint32Array>;
   declare readonly data: Uint8Array;
-  /** @internal */
-  declare readonly _dv: DataView;
   constructor(arena: Arena, capacity: number) {
     pos(capacity);
     this._len = arena.slot(Uint32Array);
     this.data = arena.view(Uint8Array, capacity, 1);
-    this._dv = new DataView(this.data.buffer, this.data.byteOffset, capacity);
   }
   get capacity(): number { return this.data.length; }
   get length(): number { return this._len[0]; }
@@ -123,28 +101,13 @@ export class FixedString {
   str(source: Bytes): this {
     return source instanceof Uint8Array ? this.bytes(source) : this.bytes(source.data, source.offset ?? 0, source.length);
   }
-  u32(val: number): this {
-    const v = val >>> 0, p = this._len[0], d = this.data;
-    this._len[0] = p + 10 > d.length ? writeU32TruncBuf(d, d.length, v, p)
-      : v >= 1e8 ? ((val = (v / 1e8) >>> 0), writeU32BigDV(this._dv, p, val, v - val * 1e8))
-      : writeU32SmiDV(this._dv, p, v);
-    return this;
-  }
-  u32From(s: Uint32Array, i = 0): this {
-    const v = s[i]!, p = this._len[0], d = this.data;
-    this._len[0] = p + 10 > d.length ? writeU32TruncBuf(d, d.length, v, p)
-      : v >= 1e8 ? ((i = (v / 1e8) >>> 0), writeU32BigDV(this._dv, p, i, v - i * 1e8))
-      : writeU32SmiDV(this._dv, p, v);
-    return this;
-  }
+  u32(val: number): this { const v = val >>> 0, hi = v < 1e8 ? 0 : (v / 1e8) | 0; this._len[0] = writeU32(this.data, this._len[0], hi, v - hi * 1e8); return this; }
+  /** As u32(), for the number in `s[i]`: read here, a value of 2^30 or more is never boxed on its way in. */
+  u32From(s: Uint32Array, i = 0): this { const v = s[i]!, hi = v < 1e8 ? 0 : (v / 1e8) | 0; this._len[0] = writeU32(this.data, this._len[0], hi, v - hi * 1e8); return this; }
   i32(val: number): this { const s = val | 0; return this.u32(s < 0 ? (this.byte(45), -s) : s); }
   i32From(s: Int32Array, i = 0): this {
-    const n = s[i]!, d = this.data; let p = this._len[0], v = n;
-    if (n < 0) { if (p < d.length) d[p++] = 45; v = (-n) >>> 0; }
-    this._len[0] = p + 10 > d.length ? writeU32TruncBuf(d, d.length, v, p)
-      : v >= 1e8 ? ((i = (v / 1e8) >>> 0), writeU32BigDV(this._dv, p, i, v - i * 1e8))
-      : writeU32SmiDV(this._dv, p, v);
-    return this;
+    const n = s[i]!, v = n < 0 ? (this.byte(45), -n) : n, hi = v < 1e8 ? 0 : (v / 1e8) | 0;
+    this._len[0] = writeU32(this.data, this._len[0], hi, v - hi * 1e8); return this;
   }
   /** Replaces the contents with `value` encoded as UTF-8. Returns false (unchanged) if it doesn't fit. */
   set(value: string): boolean { const w = encodeUtf8Into(value, this.data, 0, this.data.length); return w >= 0 && ((this._len[0] = w), true); }
@@ -155,45 +118,4 @@ export class FixedString {
     return true;
   }
   decode(): string { return decodeUtf8(this.data, 0, this._len[0]); }
-}
-
-export type FormatPart = Int32Array | Uint32Array | Uint8Array | FixedString;
-export type CompiledFormat = (dst: FixedString) => void;
-
-const EMIT = `if(v<10)d[p++]=48+v;else if(v<100){dv.setUint16(p,P16[v],!0);p+=2;}else if(v>=1e8){t=(v/1e8)>>>0;p=wB(dv,p,t,v-t*1e8);}else p=wS(dv,p,v);`;
-
-export function compileFormat(strings: TemplateStringsArray, ...parts: readonly FormatPart[]): CompiledFormat {
-  const toks: FormatPart[] = [], names = ["P16", "wS", "wB", "fb"], vals: unknown[] = [P16, writeU32SmiDV, writeU32BigDV, null];
-  const dyn: string[] = [], ops: string[] = [];
-  let stat = 0;
-  const add = (t: FormatPart): void => {
-    const i = toks.push(t), n = `r${i}`;
-    if (t instanceof Uint8Array) {
-      stat += t.length;
-      if (t.length <= 16) {
-        let j = 0;
-        for (; j + 4 <= t.length; j += 4) ops.push(`dv.setUint32(p,${t[j]! | (t[j + 1]! << 8) | (t[j + 2]! << 16) | (t[j + 3]! << 24)},!0);p+=4;`);
-        for (; j < t.length; j++) ops.push(`d[p++]=${t[j]!};`);
-      } else { names.push(n); vals.push(t); ops.push(`d.set(${n},p);p+=${t.length};`); }
-    } else {
-      names.push(n); vals.push(t);
-      if (t instanceof Uint32Array || t instanceof Int32Array) {
-        const sg = t instanceof Int32Array; stat += sg ? 11 : 10;
-        ops.push(`v=${n}[0];${sg ? "if(v<0){d[p++]=45;v=(-v)>>>0;}" : ""}${EMIT}`);
-      } else { dyn.push(`${n}._len[0]`); ops.push(`s=${n}.data;l=${n}._len[0];for(j=0;j<l;j++)d[p+j]=s[j];p+=l;`); }
-    }
-  };
-  for (let i = 0; i < strings.length; i++) {
-    if (strings[i]) add(staticBytes(strings[i]!));
-    if (parts[i] !== undefined) add(parts[i]!);
-  }
-  const fb: CompiledFormat = (dst) => {
-    dst.clear();
-    for (const t of toks)
-      t instanceof Uint8Array ? dst.bytes(t) : t instanceof Int32Array ? dst.i32From(t) : t instanceof Uint32Array ? dst.u32From(t) : dst.str(t);
-  };
-  vals[3] = fb;
-  try {
-    return (new Function(...names, `return function(dst){const d=dst.data,dv=dst._dv;if(d.length<${dyn.length ? `${stat}+${dyn.join("+")}` : stat})return fb(dst);let p=0,v,t,s,l,j;${ops.join("")}dst._len[0]=p;}`) as (...a: unknown[]) => CompiledFormat)(...vals);
-  } catch { return fb; }
 }

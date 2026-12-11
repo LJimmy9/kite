@@ -115,19 +115,15 @@ function mkPool(arena: Arena, cap: number, hyd: boolean, gen: boolean, nc: NumCo
     on < 0 ? (h[1] = op) : (p[on] = op);
   };
   const drop = (id: number): void => {
-    if (tc.length === 1) tc[0]!.clear(id);
-    else for (let i = 0; i < tc.length; i++) tc[i]!.clear(id);
+    for (let i = 0; i < tc.length; i++) tc[i]!.clear(id);
     if (g) g[id] = (g[id]! + 1) & 32767;
   };
   const add = (): number => {
     let id = h[2];
     if (id >= 0) h[2] = n[id]!;
     else { if ((id = h[3]) >= cap) return -1; h[3] = id + 1; }
-    if (!sc.length && nc.length === 2) { nc[0]![id] = nv[0]!; nc[1]![id] = nv[1]!; }
-    else {
-      for (let i = 0; i < nc.length; i++) nc[i]![id] = nv[i]!;
-      for (let i = 0; i < sc.length; i++) sc[i]![id]!.clear();
-    }
+    for (let i = 0; i < nc.length; i++) nc[i]![id] = nv[i]!;
+    for (let i = 0; i < sc.length; i++) sc[i]![id]!.clear();
     return link(id, -1), count[0]++, id;
   };
   const moveBefore = (id: number, bid: number): boolean => {
@@ -323,7 +319,7 @@ type ValueOf<F> = F extends { readonly [VALUE]?: infer T extends number } ? T : 
 export type StructView<S extends StructSchema> =
   { -readonly [K in NumericKeys<S>]: ValueOf<S[K]> } &
   { readonly [K in StrKeys<S>]: FixedString } &
-  { /** The one-element arrays behind the numeric fields, for APIs that take a Slot (compileFormat). */
+  { /** The one-element arrays behind the numeric fields, for APIs that take a Slot (FixedString.u32From, ui.scrollSlot). */
     readonly slots: { readonly [K in NumericKeys<S>]: Col<S[K], true> } };
 export interface StructDef<S extends StructSchema> {
   readonly schema: S;
@@ -331,31 +327,6 @@ export interface StructDef<S extends StructSchema> {
   alloc(arena: Arena, options?: { readonly hydrate?: boolean }): StructView<S>;
 }
 export type StructOf<T> = T extends StructDef<infer S> ? StructView<S> : never;
-
-type Accessors = new (slots: Record<string, NumCol>, strings: Record<string, FixedString>) => object;
-const IDENT = /^[A-Za-z_][\w]*$/;
-
-/** One class per struct, with a separate getter/setter per field so each stays monomorphic once optimized. */
-function accessorClass(numeric: readonly string[], strings: readonly string[]): Accessors {
-  const body = [
-    "return class {",
-    "constructor(n, s) { this.slots = n;",
-    ...numeric.map((k) => `this.$${k} = n.${k};`),
-    ...strings.map((k) => `this.${k} = s.${k};`),
-    "}",
-    ...numeric.map((k) => `get ${k}() { return this.$${k}[0]; } set ${k}(v) { this.$${k}[0] = v; }`),
-    "}",
-  ].join("\n");
-  try { return new Function(body)() as Accessors; } catch { /* CSP without unsafe-eval: shared accessors below */ }
-  class Fallback { constructor(n: Record<string, NumCol>, s: Record<string, FixedString>) { Object.assign(this, s, { slots: n }); } }
-  for (const k of numeric) {
-    Object.defineProperty(Fallback.prototype, k, {
-      get(this: { slots: Record<string, NumCol> }) { return this.slots[k]![0]; },
-      set(this: { slots: Record<string, NumCol> }, v: number) { this.slots[k]![0] = v; },
-    });
-  }
-  return Fallback;
-}
 
 /**
  * Describes named scalar state kept in an Arena, so it is snapshotted, restored and undone with everything else.
@@ -365,21 +336,19 @@ function accessorClass(numeric: readonly string[], strings: readonly string[]): 
  *     session.screen = 2; session.selectedRow++; session.status.set("Ready");
  */
 export function defineStruct<const S extends StructSchema>(schema: S): StructDef<S> {
-  const numeric: string[] = [], strings: string[] = [];
-  for (const [key, field] of Object.entries(schema)) {
-    if (!IDENT.test(key) || key === "slots") throw Error(`defineStruct: invalid field name "${key}"`);
-    (field.k === "str" ? strings : numeric).push(key);
-  }
-  const Accessors = accessorClass(numeric, strings);
+  const fields = Object.entries(schema) as Array<[string, Field<NumericKind | "str">]>;
+  if ("slots" in schema) throw Error('defineStruct: invalid field name "slots"');
   return {
     schema,
     alloc(arena, options) {
-      const hydrate = !!options?.hydrate, slots: Record<string, NumCol> = {}, fixed: Record<string, FixedString> = {};
-      for (const [key, field] of Object.entries(schema) as Array<[string, Field<NumericKind | "str">]>) {
-        if (field.k === "str") fixed[key] = new FixedString(arena, field.cap);
-        else slots[key] = arena.slot(CTOR[field.k] as TypedArrayCtor<NumCol>, hydrate ? undefined : field.v);
+      const hydrate = !!options?.hydrate, slots: Record<string, NumCol> = {}, view: Record<string, unknown> = { slots };
+      for (const [key, field] of fields) {
+        if (field.k === "str") { view[key] = new FixedString(arena, field.cap); continue; }
+        // A numeric field reads and writes its own one-element array.
+        const slot = slots[key] = arena.slot(CTOR[field.k] as TypedArrayCtor<NumCol>, hydrate ? undefined : field.v);
+        Object.defineProperty(view, key, { enumerable: true, get: () => slot[0], set: (v: number) => { slot[0] = v; } });
       }
-      return new Accessors(slots, fixed) as StructView<S>;
+      return view as StructView<S>;
     },
   };
 }

@@ -1,15 +1,17 @@
 // Drives demo.html in headless Chrome over the DevTools Protocol and checks what a Node test can't see: that the
 // shaders compile on a real GPU, that animations run and then stop, that an idle page draws nothing, that
-// animating allocates nothing, and that on a phone-sized screen every gesture works under a finger.
+// animating allocates nothing, that text can be selected and the keyboard and a screen reader reach every control,
+// and that on a phone-sized screen every gesture works under a finger.
 //
 //   npm run demo && npm run demo:check          (--shots <dir> keeps screenshots; --headed opens a window;
-//                                                --webgl2 runs it all on the fallback, as a browser without WebGPU)
+//                                                --webgl2 runs it all on the fallback, as a browser without WebGPU;
+//                                                --port <n>: a browser of its own for a second run)
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ID } from "../demo/demo.ts";
-import { captureConsole, click, evaluate, launchChrome, mouse, navigate, screenshot, sleep, wheel, type Cdp } from "./cdp.ts";
+import { captureConsole, click, evaluate, launchChrome, mouse, navigate, sampleHeap, screenshot, sleep, wheel, type AllocSite, type Cdp } from "./cdp.ts";
 
 const args = process.argv.slice(2), flag = (name: string): string | undefined => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1] ?? ""; };
 const file = join(import.meta.dirname, "../demo.html"), shots = flag("--shots"), fallback = flag("--webgl2") !== undefined;
@@ -19,7 +21,7 @@ if (!existsSync(file)) { console.error("demo.html is missing: run `npm run demo`
 let failed = 0;
 const check = (ok: boolean, what: string): void => { console.log(`${ok ? "PASS" : "FAIL"} ${what}`); if (!ok) failed++; };
 
-const browser = await launchChrome({ profileDir: join(tmpdir(), "kite-demo-chrome"), headless: flag("--headed") === undefined });
+const browser = await launchChrome({ port: Number(flag("--port") ?? 9333), profileDir: join(tmpdir(), `kite-demo-chrome-${flag("--port") ?? 9333}`), headless: flag("--headed") === undefined });
 const page: Cdp = browser.page;
 const js = <T>(expression: string): Promise<T> => evaluate<T>(page, expression);
 const rect = (id: number): Promise<number[] | null> => js(`(() => { const r = new Float32Array(4); return app.ui.hitRect(${id}, r) ? Array.from(r) : null; })()`);
@@ -46,7 +48,7 @@ const setViewport = (width: number, height: number, mobile = false, deviceScaleF
   page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor, mobile });
 type Form = { name: string; plan: number; seats: number; yearly: boolean; agreed: boolean; menuOpen: boolean; focused: boolean };
 type State = { switches: number[]; webgl2: boolean; days: number[]; year: number; pinned: number; sheetOpen: boolean; queue: number[]; scroll: number; particles: number; form: Form };
-const key = (name: string, code: number): Promise<unknown> => page.send("Input.dispatchKeyEvent", { type: "keyDown", key: name, code: name, windowsVirtualKeyCode: code });
+const key = (name: string, code: number, more: object = {}): Promise<unknown> => page.send("Input.dispatchKeyEvent", { type: "keyDown", key: name, code: name, windowsVirtualKeyCode: code, ...more });
 const state = (): Promise<State> => js<State>("peek()");
 const same = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
 const started = async (): Promise<void> => {
@@ -150,7 +152,7 @@ try {
   await sleep(700); await shot("3-toast");
   const shown = await frames(), withToast = await js<number>("app.ui.quadCount");
   await sleep(1200);
-  check(withToast > baseQuads && (await frames()) === shown, "a toast is up, and nothing is drawn while it waits");
+  check(withToast > baseQuads && (await frames()) === shown && (await js<string>("document.querySelector('[aria-live]').textContent")) === "Hello from a toast", "a toast is up and announced, and nothing is drawn while it waits");
   await sleep(1500); await settle();
   check((await js<number>("app.ui.quadCount")) === baseQuads, "the toast timed out by itself (animate(ms) woke the page)");
 
@@ -206,34 +208,45 @@ try {
   await js("Object.assign(timing, { n: 0, sum: 0, max: 0, late: 0 })");
   await page.send("HeapProfiler.enable"); await page.send("HeapProfiler.collectGarbage");
   const heap0 = (await page.send<{ usedSize: number }>("Runtime.getHeapUsage")).usedSize;
-  await page.send("HeapProfiler.startSampling", { samplingInterval: 128, includeObjectsCollectedByMajorGC: true, includeObjectsCollectedByMinorGC: true });
-  await sleep(3500);
-  type Node = { callFrame: { functionName: string; url: string; lineNumber: number }; selfSize: number; children: Node[] };
-  const { profile } = await page.send<{ profile: { head: Node } }>("HeapProfiler.stopSampling");
+  const sites = await sampleHeap(page, 128, () => sleep(3500));
   const timing = await js<{ n: number; sum: number; max: number; late: number }>("timing");
   await page.send("HeapProfiler.collectGarbage");
   const heap1 = (await page.send<{ usedSize: number }>("Runtime.getHeapUsage")).usedSize;
   // Where the bytes came from: the page's own code (the Ui and the demo) apart from what the browser allocates for
   // each frame (WebGPU's texture view, encoder, pass and command buffer; the clock's numbers).
-  const sites = new Map<string, number>();
-  let sampled = 0, ours = 0;
-  (function walk(n: Node): void {
-    if (n.selfSize) {
-      const { functionName: fn, url, lineNumber } = n.callFrame, own = url.endsWith("demo.html") && fn !== "render";
-      const key = `${fn || "(anonymous)"} ${own ? `demo.html:${lineNumber + 1}` : "(browser, WebGPU)"}`;
-      sites.set(key, (sites.get(key) ?? 0) + n.selfSize); sampled += n.selfSize; if (own) ours += n.selfSize;
-    }
-    n.children.forEach(walk);
-  })(profile.head);
+  const own = (s: AllocSite): boolean => s.file === "demo.html" && s.fn !== "render", sum = (list: AllocSite[]): number => list.reduce((n, s) => n + s.bytes, 0);
+  const sampled = sum(sites), ours = sum(sites.filter(own));
   console.log(`  ${timing.n} frames in 3.5 s with ${await js<number>("app.ui.quadCount")} quads: ${(timing.sum / timing.n).toFixed(3)} ms of CPU each for draw, layout and submit (max ${timing.max.toFixed(2)} ms), ${timing.late} late`);
   console.log(`  heap ${(heap0 / 1024).toFixed(0)} kB → ${(heap1 / 1024).toFixed(0)} kB; sampled allocations ${(sampled / timing.n).toFixed(1)} B/frame, of which the Ui and the demo ${(ours / timing.n).toFixed(1)} B/frame`);
-  for (const [site, bytes] of [...sites].sort((a, b) => b[1] - a[1]).slice(0, 6)) console.log(`    ${(bytes / timing.n).toFixed(1).padStart(7)} B/frame  ${site}`);
+  for (const s of sites.slice(0, 6)) console.log(`    ${(s.bytes / timing.n).toFixed(1).padStart(7)} B/frame  ${own(s) ? s.at : `${s.fn || "(anonymous)"} (browser, WebGPU)`}`);
   check(timing.n > 180 && timing.n < 230 && timing.late <= 4, `one frame per display refresh while animating (${timing.n} frames in 3.5 s)`);
   check(timing.sum / timing.n < 2, "a frame costs under 2 ms of CPU");
   // What is left: two clock readings a frame, and the odd number boxed by code V8 hasn't fully compiled yet.
   check(ours / timing.n < 128, "the Ui and the demo allocate next to nothing while animating");
   check(sampled / timing.n < 512 && heap1 - heap0 < 65536, "and the heap does not grow");
   await click(page, ...(await middle(ID.toggle))); await settle();
+
+  // 8b. What a canvas lacks by itself: a drag selects text and the page's copy command copies it; Tab walks the page's
+  //     mirror of the controls, ringed, and Enter presses one; a sheet takes the focus; a screen reader is told it all.
+  await js(`document.addEventListener("copy", (e) => { self.copied = e.clipboardData.getData("text/plain"); })`);
+  await mouseSweep([120, 36], [300, 36]); await sleep(150); await shot("8-selected");
+  const picked = await js<string>("app.ui.selectedText()");
+  await key("c", 67, { modifiers: 4, commands: ["copy"] }); await sleep(100);
+  await click(page, 640, 60); await sleep(100);
+  check(picked.length > 10 && "springs, glides and fades with no animation state".includes(picked) && (await js<string>("self.copied")) === picked && !(await js<boolean>("app.ui.hasSelection")), `dragging across text selects it ("${picked}"), copying copies it, and a click on nothing lets it go`);
+  const focus = (): Promise<string> => js(`(() => { const a = document.activeElement; return [a.dataset.k, a.role, a.ariaChecked, a.textContent].join("|"); })()`);
+  const tree = async (): Promise<string[]> => (await page.send<{ nodes: { role?: { value: string }; name?: { value: string } }[] }>("Accessibility.getFullAXTree")).nodes.map((n) => `${n.role?.value} ${n.name?.value}`);
+  for (let i = 0; i < 5; i++) await key("Tab", 9);
+  await sleep(200); await shot("8-focus");
+  const tabbed = await focus(), ringOn = await js<number>("app.ui.focusedId"), whole = await tree();
+  await key("Enter", 13, { text: "\r" }); await sleep(300);
+  check(tabbed === `${ID.day}|switch|true|Mon` && ringOn === ID.day && (await state()).days[0] === 0 && (await focus()) === `${ID.day}|switch|false|Mon`, `Tab reaches the fifth control (${tabbed}), and Enter flips it`);
+  await key("Enter", 13, { text: "\r" }); await js(`app.ui.focusedId = ${ID.about}`); await sleep(300); await key("Enter", 13, { text: "\r" }); await settle(); await shot("8-sheet-by-keyboard");
+  const inSheet = await focus(), under = await js<boolean>(`document.querySelector('[data-k="${ID.toggle}"]').inert`), read = await tree();
+  await key("Escape", 27); await settle(); await sleep(200);
+  check(inSheet === `${ID.done}|||Done` && under && (await focus()).startsWith(`${ID.about}|`) && !(await state()).sheetOpen, "a sheet opened from the keyboard takes the focus, makes what is under it inert, and gives the focus back");
+  check(["heading Controls", "slider Seats", "switch Mon"].every((n) => whole.includes(n)) && read.includes("button Done") && read.includes("heading One draw call") && !read.includes("switch Mon"), `a screen reader is given headings, a slider and switches; under a sheet, the sheet's text and button and nothing else (${whole.length} nodes, then ${read.length})`);
+  await js("document.activeElement.blur()"); await settle();
 
   // 9. A narrow window stacks the cards in one scrolling column.
   await setViewport(420, 760); await settle();
@@ -242,6 +255,10 @@ try {
   await shot("9-narrow");
   const moved = await rect(ID.song + 1);
   check(!!moved && (await rect(ID.toggle)) === null || (await rect(ID.toggle))![1]! < top0, "narrow: one column, and the wheel scrolls it");
+  // What is scrolled out of sight is still there for the keyboard: the page scrolls to where it lands, and Home back.
+  await js(`document.querySelector('[data-k="${ID.seg}"]').focus()`); await settle(); await shot("9-focus-scrolls");
+  const landed = await rect(ID.seg), ringed = await js<number>("app.ui.focusedId"); await key("Home", 36); await settle();
+  check(!!landed && landed[1]! + landed[3]! <= 760 && ringed === ID.seg && (await state()).scroll === 0, "narrow: the keyboard lands on a control below the fold and the page scrolls to it; Home scrolls back to the top");
 
   // 10. A phone: 390 × 844 at 3×, touch only, loaded afresh as a phone would load it.
   const PW = 390, PH = 844;
@@ -253,6 +270,7 @@ try {
   const touch = (type: string, x: number, y: number): Promise<unknown> => page.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
   const tap = async (id: number): Promise<void> => { const [x, y] = await middle(id); await touch("touchStart", x, y); await sleep(40); await touch("touchEnd", x, y); };
   /** A finger lands, rests `hold` ms, moves to `to`, rests `pause` ms (50 or more: no fling) and, unless `keep`, lifts. */
+  // Kept down for a screenshot, it rests first: while Chrome captures, a touch still on its way lands scaled (195, 548 at 130, 365).
   async function swipe(from: [number, number], to: [number, number], hold = 0, pause = 0, keep = false): Promise<void> {
     await touch("touchStart", ...from); await sleep(hold);
     for (let i = 1; i <= 10; i++) { await touch("touchMove", from[0] + ((to[0] - from[0]) * i) / 10, from[1] + ((to[1] - from[1]) * i) / 10); await sleep(16); }
@@ -279,7 +297,7 @@ try {
   // (that can't be a scroll), after a rest when it starts up or down. A plain swipe up or down scrolls the page.
   await tap(ID.toggle); await settle();
   check(same((await state()).switches, [1, 1, 0]), "touch: a tap flips a switch");
-  await swipe(await middle(ID.toggle), await middle(ID.toggle + 2), 350, 0, true);
+  await swipe(await middle(ID.toggle), await middle(ID.toggle + 2), 350, 120, true);
   await shot("10-sweeping");
   const midSweep = await state();
   await touch("touchEnd", 0, 0); await settle();
@@ -327,7 +345,7 @@ try {
   // instead, and a fast one flings.
   await bring(ID.song + 4);
   const [qx, qy] = await middle(ID.song), lifted0 = (await state()).scroll;
-  await swipe([qx, qy], [qx, qy + 100], 300, 0, true);
+  await swipe([qx, qy], [qx, qy + 100], 300, 120, true);
   await shot("10-lifted");
   const liftedAt = (await rect(ID.song))![1]!;
   await touch("touchEnd", 0, 0); await settle();

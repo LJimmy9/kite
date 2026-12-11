@@ -28,7 +28,7 @@ const S = styles({
   cardSlim: { ...card, pad: 16 },                        // on a phone: seven checkboxes stay 40 px wide on a 360 px screen
   between: { w: GROW, gap: 12, align: CENTER, justify: BETWEEN },
   line: { gap: 10, align: CENTER }, stack: { w: GROW, gap: 2 }, list: { w: GROW, gap: 4, align: STRETCH }, rows: { w: GROW, gap: 12 }, fill: { w: GROW, h: GROW }, center: { w: GROW, justify: CENTER },
-  h1: { font: 2 }, h2: { font: 3 }, small: { font: 1, color: DIM }, big: { font: 4 }, body: { color: DIM },
+  h1: { font: 2, heading: 1 }, h2: { font: 3, heading: 2 }, small: { font: 1, color: DIM }, big: { font: 4 }, body: { color: DIM },
   setting: { w: GROW, h: 44, gap: 12, align: CENTER, justify: BETWEEN },
   track: { w: 48, h: 28, padX: 3, radius: 14, align: CENTER },
   thumb: { radius: 11, bg: WHITE, shadow: 6 },
@@ -36,12 +36,12 @@ const S = styles({
   button: { h: 40, padX: 16, radius: 12, bg: LINE, hoverBg: LIFT, activeBg: 0x424e6bff },
   primary, submit: { ...primary, w: GROW },
   field: { w: GROW, h: 44, gap: 12, align: CENTER }, label: { w: 52, font: 1, color: DIM }, count: { w: 20, font: 3 },
-  input, select: { ...input, justify: BETWEEN }, typed: { font: 5 },
+  input, select: { ...input, justify: BETWEEN }, typed: { font: 5 }, caret: { font: 1, color: DIM, select: false },   // `select: false`: decoration, neither selected nor read out
   menu: { pad: 4, align: STRETCH, bg: 0x1b2030ff, radius: 12, border: LIFT, borderWidth: 1, shadow: 30 },
-  option: { w: GROW, h: 40, padX: 12, align: CENTER, justify: BETWEEN, radius: 8, hoverBg: LIFT, activeBg: 0x424e6bff }, tick: { color: BLUE, font: 3 },
+  option: { w: GROW, h: 40, padX: 12, align: CENTER, justify: BETWEEN, radius: 8, hoverBg: LIFT, activeBg: 0x424e6bff }, tick: { color: BLUE, font: 3, select: false },
   slide: { w: GROW, h: 40 }, rail: { radius: 3, bg: LINE }, railOn: { radius: 3, bg: BLUE },
   radio: { h: 40, gap: 8, align: CENTER }, ring: { w: 20, h: 20, radius: 10, border: DIM, borderWidth: 2, align: CENTER, justify: CENTER }, dot: { radius: 5, bg: BLUE },
-  checkRow: { w: GROW, h: 40, gap: 10, align: CENTER }, box: { w: 20, h: 20, radius: 6, border: DIM, borderWidth: 1, align: CENTER, justify: CENTER }, boxTick: { font: 1, color: WHITE },
+  checkRow: { w: GROW, h: 40, gap: 10, align: CENTER }, box: { w: 20, h: 20, radius: 6, border: DIM, borderWidth: 1, align: CENTER, justify: CENTER }, boxTick: { font: 1, color: WHITE, select: false },
   handle: { w: 40, h: GROW, gap: 3, align: CENTER, justify: CENTER },
   song: { ...song, hoverBg: 0x1e2433ff }, songHeld: { ...song, bg: 0x232a3bff, border: BLUE, borderWidth: 1, shadow: 24 },
   segs: { h: 46, pad: 3, radius: 13, bg: INSET }, seg: { w: GROW, h: GROW, align: CENTER, justify: CENTER },
@@ -56,24 +56,24 @@ const S = styles({
   toasts: { ...toasts, align: END }, toastsNarrow: { ...toasts, align: CENTER },
   toast: { h: 40, padX: 14, gap: 10, align: CENTER, radius: 12, bg: 0x232a3bff, border: LIFT, borderWidth: 1, shadow: 20 },
 });
-/** A finger rather than a mouse: only the wording changes, every gesture works with both. */
+/** A finger rather than a mouse: the wording changes and copying takes a button; every gesture works with both. */
 const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
 const L = labels({
   title: "kite", tagline: "springs, glides and fades with no animation state", about: "About", done: "Done", ms: " ms · ", quads: " quads", gpu: " · WebGPU", gl: " · WebGL2",
   controls: "Controls", controlsHint: "toggle() + spring()", slow: "Slow motion", toasts: "Toasts", pink: "Pink accent", gl2: "Draw with WebGL2", nowGl: "Now drawing with WebGL2", nowGpu: "Now drawing with WebGPU", noGpu: "No WebGPU in this browser", noGl: "No WebGL2 in this browser", notify: "Show a toast", hello: "Hello from a toast",
-  days: "MTWTFSS", sweep: coarse ? "Swipe across several to set them together" : "Press one and drag across the rest",
+  days: "MTWTFSS", dayNames: "MonTueWedThuFriSatSun", move: "Reorder", sweep: coarse ? "Swipe across several to set them together" : "Press one and drag across the rest",
   form: "Form", formHint: "pin() + raise() + drag()", name: "Name", plan: "Plan", seats: "Seats", billing: "Billing", monthly: "Monthly", yearly: "Yearly −20%",
   terms: "I agree to the terms", start: "Start for $", perMonth: " a month", free: "Free", pro: "Pro · $10 a seat", team: "Team · $25 a seat", caret: "▾", check: "✓", welcome: "You're in",
   queue: "Up next", queueHint: "drag() + glide() + raise()", moved: "Queue reordered",
   sales: "Sales", salesHint: "spring() per bar", months: "JanFebMarAprMayJunJulAugSepOctNovDec", allYear: "Whole year", y0: "2023", y1: "2024", y2: "2025",
   confetti: "Confetti", confettiHint: "sprite() + alpha()", click: coarse ? "Tap anywhere" : "Click anywhere", bits: " particles",
-  sheetTitle: "One draw call",
+  sheetTitle: "One draw call", none: "", copy: "Copy", copied: "Copied",
   sheetText: "Every box, shadow, gradient and glyph on this page is one instanced quad. Idle, it draws nothing; moving, a frame allocates nothing, so there is no garbage to collect.",
 });
 // Ids name what can be pressed; keys name what moves, from frame to frame.
 export const ID = {
   toggle: 1, notify: 10, about: 11, done: 12, stage: 20, scrim: 21, sheet: 22, day: 30,
-  name: 40, plan: 41, seats: 42, bill: 43, terms: 45, submit: 46, away: 47, option: 50, song: 100, grip: 110, bar: 200, seg: 300,
+  name: 40, plan: 41, seats: 42, bill: 43, terms: 45, submit: 46, away: 47, copy: 48, option: 50, song: 100, grip: 110, bar: 200, seg: 300,
 };
 const K = { card: 0, track: 10, thumb: 20, squash: 26, accent: 30, total: 31, pill: 32, sheet: 33, scrim: 34, bar: 40, song: 60, toast: 100, day: 170, pop: 180, menu: 190, seats: 191, bill: 192, terms: 194, price: 195, shake: 196 };
 
@@ -112,7 +112,7 @@ function toast(label: Uint8Array, on = 1): void {
 function drawToasts(ui: Ui, wide: boolean): void {
   ui.col(wide ? S.toasts : S.toastsNarrow); ui.place(0, 0); ui.raise();   // above everything, the sheet included
   for (let n = 0; n < notes.length; n++) {
-    if (notes.born[n]! < 0) notes.born[n] = ui.now;
+    if (notes.born[n]! < 0) { notes.born[n] = ui.now; ui.say(notes.label.data, notes.label.offset(n), notes.label.length(n)); }
     const key = K.toast + notes.key[n]!, left = notes.born[n]! + 2400 - ui.now, a = ui.spring(key, left > 0 ? 255 : 0, 260, 0, 0);
     if (left > 0) ui.animate((left | 0) + 1);            // come back when it is due, drawing nothing until then
     else if (!a) { notes.removeAt(n--); continue; }
@@ -141,7 +141,7 @@ function controls(ui: Ui): void {
   ui.speed = sw[0] ? 0.2 : 1;
   ui.row(slim ? S.daysSlim : S.days);                    // checkboxes are toggles too: one sweep sets a run of days
   for (let d = 0; d < 7; d++) {
-    ui.row(S.day, ID.day + d);
+    ui.row(S.day, ID.day + d); ui.label(L.dayNames, d * 3, 3);   // what a screen reader calls it: "Mon", not "M"
     const on = ui.toggle(ID.day + d, days[d]! > 0);
     days[d] = +on;
     // Two springs to one target, one of them bouncy: their difference is a hop that ends where it began.
@@ -179,13 +179,13 @@ function form(ui: Ui, shown: boolean): void {
 
   field(ui, L.plan);
   if (ui.row(S.select, ID.plan, menuOpen && SELECTED)) menuOpen = !menuOpen;
-  ui.text(PLANS[plan]!); ui.text(L.caret, S.small);
+  ui.text(PLANS[plan]!); ui.text(L.caret, S.caret);
   ui.end();
   ui.end();
 
-  // A slider: a click sets it, a drag scrubs it. The thumb springs from step to step.
+  // A slider: a click sets it, a drag scrubs it, the arrow keys step it once Tab is on it (onKeyDown); the thumb springs along.
   field(ui, L.seats);
-  const tapped = ui.row(S.slide, ID.seats), scrubbed = ui.drag(ID.seats, 250) === 1;
+  const tapped = ui.row(S.slide, ID.seats), scrubbed = ui.drag(ID.seats, 250) === 1; ui.label(L.seats); ui.range(seats, 1, MAX_SEATS);
   if (ui.hitRect(ID.seats, box)) {
     const span = (box[2]! | 0) - 22;
     if (tapped || scrubbed) seats = Math.max(1, Math.min(MAX_SEATS, 1 + Math.round(((ui.pointerX - box[0]! - 11) * (MAX_SEATS - 1)) / span)));
@@ -198,7 +198,7 @@ function form(ui: Ui, shown: boolean): void {
 
   field(ui, L.billing);
   for (let i = 0; i < 2; i++) {
-    if (ui.row(S.radio, ID.bill + i)) yearly = i > 0;
+    if (ui.row(S.radio, ID.bill + i, yearly === i > 0 && SELECTED)) yearly = i > 0;
     ui.row(S.ring); const d = Math.max(0, ui.spring(K.bill + i, yearly === i > 0 ? 10 : 0, 220, 0.5)); ui.bar(d, d, S.dot); ui.end();
     ui.text(i ? L.yearly : L.monthly);
     ui.end();
@@ -224,7 +224,7 @@ function menu(ui: Ui): void {
   const a = ui.spring(K.menu, menuOpen ? 255 : 0, 140, 0, 0), h = PLANS.length * 40 + 8;
   if (!a || !ui.hitRect(ID.plan, box)) return;
   const below = (box[1]! + box[3]! + 6) | 0, y = below + h > ui.height - 8 ? (box[1]! - h - 6) | 0 : below;
-  if (menuOpen) { if (ui.col(S.fill, ID.away)) menuOpen = false; ui.place(0, 0); ui.raise(); ui.end(); }
+  if (menuOpen) { if (ui.col(S.fill, ID.away)) menuOpen = false; ui.label(L.none); ui.place(0, 0); ui.raise(); ui.end(); }
   ui.col(S.menu); ui.size(box[2]! | 0, h); ui.place(box[0]! | 0, y); ui.raise(); ui.alpha(a); ui.shift(0, (a - 255) >> 5);
   for (let i = 0; i < PLANS.length; i++) {
     if (ui.row(S.option, ID.option + i)) { plan = i; menuOpen = false; }
@@ -260,7 +260,7 @@ function queue(ui: Ui): void {
     ui.bar(34, 34, ART[id]!);
     ui.col(S.stack); ui.cell(songs.title, slot, S.h2); ui.cell(songs.artist, slot, S.small); ui.end();
     ui.text(fmt.begin().u32((secs / 60) | 0).byte(58).byte(48 + (((secs % 60) / 10) | 0)).byte(48 + (secs % 10)).end(), S.small);
-    ui.col(S.handle, ID.grip + id); ui.bar(16, 2, S.grip); ui.bar(16, 2, S.grip); ui.bar(16, 2, S.grip); ui.end();
+    ui.col(S.handle, ID.grip + id); ui.label(L.move); ui.bar(16, 2, S.grip); ui.bar(16, 2, S.grip); ui.bar(16, 2, S.grip); ui.end();
     ui.end();
   }
   ui.end();
@@ -281,7 +281,7 @@ function sales(ui: Ui, wide: boolean, inner: number): void {
   ui.row(S.segs); ui.size(3 * segW + 6, -1);
   ui.row(S.pill); ui.size(segW, -1); ui.place(3 + year * segW, 3); ui.glide(K.pill, 320, 0.3); ui.end();
   for (let y = 0; y < 3; y++) {
-    if (ui.row(S.seg, ID.seg + y)) year = y;
+    if (ui.row(S.seg, ID.seg + y, y === year && SELECTED)) year = y;
     ui.text(YEARS[y]!, y === year ? S.h2 : S.small);
     ui.end();
   }
@@ -290,8 +290,8 @@ function sales(ui: Ui, wide: boolean, inner: number): void {
   ui.bar(0, 0, S.fill);
   ui.row(S.bars);
   for (let m = 0; m < 12; m++) {
-    if (ui.col(S.slot, ID.bar + m)) pinned = pinned === m ? -1 : m;   // the whole column takes the tap, however short its bar is
-    ui.bar(-1, ui.spring(K.bar + m, data[m]!, 380 + m * 30, 0.4), S.bar);
+    if (ui.col(S.slot, ID.bar + m, m === pinned && SELECTED)) pinned = pinned === m ? -1 : m;   // the whole column takes the tap, however short its bar is
+    ui.label(L.months, m * 3, 3); ui.bar(-1, ui.spring(K.bar + m, data[m]!, 380 + m * 30, 0.4), S.bar);
     if (m === hot || m === pinned) ui.color(WHITE); else ui.color(BLUE, PINK, ui.spring(K.accent, sw[2] ? 255 : 0, 500));
     ui.end();
   }
@@ -336,13 +336,15 @@ function sheet(ui: Ui): void {
   const w = Math.min(SHEET_W, (ui.width | 0) - 16), count = Math.min(8, breakLines(ui, 0, L.sheetText, w - 48, lines)), h = 176 + count * 18;
   const held = ui.drag(ID.sheet), dy = ui.dragY | 0, pull = held !== 1 ? 0 : dy > 0 ? dy : Math.max(-40, dy >> 2);
   if (held === 2 && dy > 70) sheetOpen = false;
+  // The keyboard goes where the sheet is: onto its button while it is open, back to the one that opened it after.
+  if (ui.focusedId && sheetOpen !== (ui.focusedId === ID.done)) ui.focusedId = sheetOpen ? ID.done : ID.about;
   // While it is held the spring follows the finger exactly; let go, it carries on from there, up or down.
   const rise = ui.spring(K.sheet, sheetOpen ? h - pull : 0, held === 1 ? 1 : 420, 0.3), dark = ui.spring(K.scrim, sheetOpen ? 150 : 0, 300);
   if (rise <= 0 && !dark) return;
   if (ui.col(S.scrim, ID.scrim)) sheetOpen = false;
   ui.place(0, 0); ui.raise(); ui.alpha(dark);            // raised: over the page and whatever the page raised
-  ui.end();
-  ui.col(S.sheet, ID.sheet); ui.size(w, h + 60); ui.place(((ui.width | 0) - w) >> 1, (ui.height | 0) - rise); ui.raise();
+  ui.label(L.none); ui.end();                            // pressed in passing, like the sheet: no control to a screen reader
+  ui.col(S.sheet, ID.sheet); ui.label(L.none); ui.size(w, h + 60); ui.place(((ui.width | 0) - w) >> 1, (ui.height | 0) - rise); ui.raise();
   ui.col(S.sheetBody); ui.size(-1, h);
   ui.row(S.center); ui.bar(40, 4, S.grip); ui.end();
   ui.text(L.sheetTitle, S.h1);
@@ -406,12 +408,14 @@ export function draw(ui: Ui): void {
   menu(ui);
   sheet(ui);
   drawToasts(ui, wide);
+  // A finger has no Ctrl+C: while text is selected, there is a button for it.
+  if (coarse && ui.hasSelection) { ui.row(S.center); ui.place(0, (ui.height | 0) - 64); ui.raise(); if (ui.button(ID.copy, L.copy, S.primary)) { void navigator.clipboard.writeText(ui.selectedText()); ui.deselect(); toast(L.copied); } ui.end(); }
 }
 
 if (typeof document !== "undefined") {
   // The name field's native input. Until it has the focus it lets every touch through to the canvas (so a swipe
   // that starts on it scrolls the page, and a tap, seen by draw, focuses it); focused, it is all the browser's.
-  const name = Object.assign(document.createElement("input"), { placeholder: "Your name", maxLength: 24, autocomplete: "name", enterKeyHint: "done" });
+  const name = Object.assign(document.createElement("input"), { placeholder: "Your name", ariaLabel: "Name", maxLength: 24, autocomplete: "name", enterKeyHint: "done" });
   name.style.cssText = "position:absolute;box-sizing:border-box;margin:0;padding:0 12px;border:0;outline:0;background:none;color:#e6edf3;caret-color:#5b8cff;font:16px system-ui,sans-serif";
   let showing = true;
   const tend = (): void => {
@@ -429,11 +433,14 @@ if (typeof document !== "undefined") {
     ui, clearColor: BG, draw, ...(gl ? { api: "webgl2" } : {}),
     onFrame(ms, quads) { frameUs += (((ms * 1000) | 0) - frameUs) >> 2; quadCount = quads; tend(); },
     onPointer(e) { if (e.type === "pointerdown") name.blur(); return false; },   // a press on the canvas ends the typing, and still presses
-    onKeyDown(e) {
-      const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+    onKeyDown(e, ui) {
+      const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0, song = songs.id.indexOf(ui.focusedId - ID.song);
       if (e.key === "Escape" && (menuOpen || sheetOpen)) menuOpen = sheetOpen = false;
       else if (menuOpen && step) plan = Math.max(0, Math.min(PLANS.length - 1, plan + step));
       else if (menuOpen && e.key === "Enter") menuOpen = false;
+      // What a pointer drags, the keyboard moves with the arrows once Tab has put it there: the slider, a song.
+      else if (ui.focusedId === ID.seats) seats = Math.max(1, Math.min(MAX_SEATS, seats - step + +(e.key === "ArrowRight") - +(e.key === "ArrowLeft")));
+      else if (song >= 0 && step) songs.move(song, Math.max(0, Math.min(songs.length - 1, song + step)));
       else return false;
       return true;
     },
@@ -461,7 +468,6 @@ if (typeof document !== "undefined") {
     app.destroy(); app = undefined; canvas.after(next);
     start(next, gl).catch(() => { next.remove(); sw[3] = +webgl; toast(gl ? L.noGl : L.noGpu, 0); return start(canvas, webgl); });
   };
-  document.body.append(name);
   name.oninput = () => { rename(name.value); app?.invalidate(); };
   name.onblur = name.onfocus = () => { focused = document.activeElement === name; app?.invalidate(); };
   name.onkeydown = (e) => { if (e.key === "Enter" || e.key === "Escape") name.blur(); };

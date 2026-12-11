@@ -55,7 +55,6 @@ const ui = new Ui({
   ],
   maxNodes: 64,
   maxQuads: 1024,
-  maxHits: 32,
 });
 
 // Minimal structural Bytes buffer (zero @kite/mem import)
@@ -197,7 +196,6 @@ console.log(`PASS @kite/gpu standalone layout, quads (${rects} rects + ${glyphs}
     fonts: [{ family: "sans-serif", size: 14 }],
     maxNodes: 64,
     maxQuads: 512,
-    maxHits: 32,
   });
 
   let barClicks = 0, sliceBtnClicks = 0;
@@ -319,8 +317,9 @@ console.log(`PASS @kite/gpu standalone layout, quads (${rects} rects + ${glyphs}
   ], 1.25);
   const atlasMs = performance.now() - tAtlas0;
   assert.equal(atlas.advances.length, 5 * atlas.stride);
-  assert.ok(Math.abs(atlas.measureUtf8(0, T_TITLE, 0, T_TITLE.length) - 7 * 14 * 0.6) < 1e-3);
-  assert.ok(Math.abs(atlas.measureUtf8(0, T_DEC, 0, T_DEC.length) - 14 * 0.6) < 1e-3);
+  const measured = new Float32Array(2);
+  atlas.mi(0, T_TITLE, 0, T_TITLE.length, measured, 0); atlas.mi(0, T_DEC, 0, T_DEC.length, measured, 1);
+  assert.ok(Math.abs(measured[0]! - 7 * 14 * 0.6) < 1e-3 && Math.abs(measured[1]! - 14 * 0.6) < 1e-3);
 
   // Mock Canvas2D kerning check: verify (style, weight, family) deduplication + linear scaling + monospace skip
   let mockMeasureCalls = 0;
@@ -468,7 +467,6 @@ const uiTable = new Ui({
   ],
   maxNodes: 256,
   maxQuads: 4096,
-  maxHits: 64,
 });
 
 let tblScroll = 0;
@@ -549,7 +547,7 @@ const ITEMS = Array.from({ length: 100 }, (_, i) => utf8(`item ${i}`));
 const autoState = { clicks: "", explicit: 0, selected: -1, disableB: false, itemCount: 100 };
 const listScroll = new Uint32Array(1);
 let wheelX = 0, wheelY = 0;
-const uiAuto = new Ui({ fonts: [{ family: "sans-serif", size: 14 }], maxNodes: 128, maxHits: 32 });
+const uiAuto = new Ui({ fonts: [{ family: "sans-serif", size: 14 }], maxNodes: 128 });
 const drawItem = (_slot: number, i: number): void => {
   if (uiAuto.row(S_ITEM, AUTO, i === autoState.selected && SELECTED)) autoState.selected = i;
   uiAuto.text(ITEMS[i]!);
@@ -626,7 +624,7 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   const S_VIEW = style({ w: 300, h: 40, gap: 10, clip: true }), S_TILE = style({ w: 100, h: 40, bg: 0x30363dff });
   const ID_VIEW = 1, ID_TILE = 10, r = new Float32Array(4);
   let offset = 0;
-  const uiScroll = new Ui({ fonts: [{ family: "sans-serif", size: 14 }], maxHits: 16 });
+  const uiScroll = new Ui({ fonts: [{ family: "sans-serif", size: 14 }] });
   const drawScroll = (u: Ui): void => {
     u.row(S_VIEW, ID_VIEW);
     u.scroll(offset);
@@ -656,15 +654,15 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   assert.equal(resScroll.gcEvents, 0, "Expected 0 GC events with scroll()");
   assert.equal(resScroll.netBytes, 0, "Expected 0 net bytes allocated with scroll()");
 }
-// 6. Hit boxes grow past maxHits instead of silently dropping clicks; vlist passes the Ui to drawRow.
+// 6. Hit boxes grow with the nodes instead of silently dropping clicks; vlist passes the Ui to drawRow.
 {
   const S_CELL = style({ w: 20, h: 20 }), ID_CELL = 100, r = new Float32Array(4);
-  const uiHits = new Ui({ fonts: [{ family: "sans-serif", size: 14 }], maxHits: 4 });
+  const uiHits = new Ui({ fonts: [{ family: "sans-serif", size: 14 }], maxNodes: 4 });
   const drawCell = (_slot: number, index: number, u: Ui): void => { u.bar(-1, -1, S_CELL, ID_CELL + index); };
   uiHits.frame(800, 600, 1, u => { u.row(); u.vlist(40, 0, 40, drawCell); u.end(); });
-  assert.equal(uiHits.hitCount, 40, "all 40 cells are clickable with maxHits: 4");
+  assert.equal(uiHits.hitCount, 40, "all 40 cells are clickable with maxNodes: 4");
   assert.ok(uiHits.hitRect(ID_CELL + 39, r)); assert.equal(uiHits.hitTest(r[0]! + 5, r[1]! + 5), ID_CELL + 39);
-  console.log("PASS @kite/gpu hit boxes grow past maxHits; vlist passes the Ui");
+  console.log("PASS @kite/gpu hit boxes grow with the nodes; vlist passes the Ui");
 }
 // 7. A frame whose draw throws still consumes the click; a JS string as text fails inside draw, with a clear message.
 {
@@ -1095,4 +1093,155 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   assert.equal(resChurn.gcEvents, 0, "Expected 0 GC events with churning keys");
   assert.equal(resChurn.netBytes, 0, "Expected 0 net bytes with churning keys");
   console.log("PASS @kite/gpu motion steady-state zero-allocation checks");
+}
+// 12. Selectable text. Headless glyphs are 6 px wide at 10 px and lines 13 px tall, and with a plain root style the
+// page starts at (0, 0): "hello brave world " is at x 10…118, y 10…23, character i from 10 + 6 i.
+{
+  const u = new Ui({ fonts: [{ family: "sans-serif", size: 10 }], rootStyle: style() }), inner = u[UI_INTERNAL];
+  const S = styles({ page: { w: 400, pad: 10, gap: 4 }, row: { gap: 10 }, cell: { w: 80 }, icon: { select: false }, link: { w: 200, h: 20 }, btn: { w: 80, h: 20 } });
+  const T_ONE = utf8("hello brave world "), T_TWO = utf8("second line"), T_ADA = utf8("Ada"), T_CITY = utf8("London"), T_ICON = utf8("*");
+  let clicks = 0, inDraw: string | null = null;
+  const drawText = (ui: Ui): void => {
+    ui.col(S.page); if (inDraw === "") inDraw = ui.selectedText();                        // as a Copy button drawn first would read it
+    ui.text(T_ONE); ui.text(T_TWO);                                                       // y 10 and 27
+    ui.row(S.row); ui.text(T_ADA, S.cell); ui.text(T_CITY, S.cell); ui.text(T_ICON, S.icon); ui.end();   // y 44; x 10, 100, 190
+    if (ui.row(S.link, 5)) clicks++; ui.text(T_TWO); ui.end();                            // y 61, 20 tall
+    ui.button(6, T_ADA, S.btn);                                                           // y 85
+    ui.end();
+  };
+  const frame = (): number => u.frame(800, 600, 1, drawText);
+  const drag = (x0: number, y0: number, x1: number, y1: number): void => { u.pointer(x0, y0, true); u.pointer(x1, y1, true); u.pointer(x1, y1, false); frame(); };
+  const plain = frame();
+  assert.equal(u.hasSelection, false); assert.equal(u.selectedText(), "");
+  // A press on text, dragged: from the caret nearest the press to the one nearest the pointer.
+  u.pointer(47, 15, true); assert.equal(u.hasSelection, false, "a press selects nothing yet");
+  assert.equal(u.pointer(75, 15, true), true, "dragging it redraws"); assert.equal(u.selectedText(), "brave");
+  const n = frame(), q = new Float32Array(inner.quadBuffer, 0, n * QUAD_FLOATS), qi = new Uint32Array(inner.quadBuffer, 0, n * QUAD_FLOATS);
+  assert.deepEqual([q[0], q[1], q[2], q[3], qi[4]], [46, 10, 30, 13, 0x3b82f670], "the selection is one box behind the glyphs");
+  assert.equal(n, plain + 1, "and nothing else");
+  u.pointer(75, 15, false); frame(); assert.equal(u.selectedText(), "brave", "letting go keeps it");
+  // Across texts: a line that ends in a space runs on (a wrapped paragraph), others break; cells are tab-separated.
+  drag(47, 15, 47, 33); assert.equal(u.selectedText(), "brave world second");
+  drag(53, 33, 119, 50); assert.equal(u.selectedText(), "line\nAda\tLon"); inDraw = ""; frame(); assert.equal(inDraw, "line\nAda\tLon", "inside draw too");
+  drag(119, 50, 47, 15); assert.equal(u.selectedText(), "brave world second line\nAda\tLon", "backwards is the same selection");
+  // Words and whole texts (a double and a triple click, a finger's rest), then Shift to extend.
+  const click = (x: number, y: number): number => { u.pointer(x, y, true); u.pointer(x, y, false); return u.hitTest(x, y); };
+  click(47, 15); assert.equal(inner.su(1), true); assert.equal(u.selectedText(), "brave");
+  click(47, 15); inner.su(2); assert.equal(u.selectedText(), "hello brave world ");
+  click(300, 15); assert.equal(inner.su(1), false, "a double click beside the text selects nothing");
+  click(47, 15); inner.su(1); u.pointer(53, 33, true, true); u.pointer(53, 33, false);
+  assert.equal(u.selectedText(), "brave world second ", "Shift and a press extend the selection to there");
+  // What lets go of it: a press on nothing. A button doesn't (so one can copy), and its label is never selected.
+  u.pointer(40, 95, true); u.pointer(40, 95, false); frame(); assert.equal(u.selectedText(), "brave world second ");
+  assert.equal(u.pointer(300, 300, true), true); u.pointer(300, 300, false); assert.equal(u.hasSelection, false, "a press on nothing deselects");
+  // Text in something clickable: a tap clicks, a drag selects and doesn't click.
+  frame(); u.pointer(20, 70, true); u.pointer(20, 70, false); frame(); assert.deepEqual([clicks, u.hasSelection], [1, false]);
+  drag(20, 70, 52, 70); assert.deepEqual([clicks, u.selectedText()], [1, "cond "]);
+  // Everything: all text in draw order, without what is styled `select: false` and without button labels.
+  u.selectAll(); frame(); assert.equal(u.selectedText(), "hello brave world second line\nAda\tLondon\nsecond line");
+  u.deselect(); assert.equal(u.selectedText(), "");
+  // A finger: the press asks its host for a rest of 450 ms (so a swipe can scroll), which selects the word under it.
+  u.pointer(47, 15, true); assert.deepEqual([inner.dh & 0xffff, inner.dh & 0x40000], [450, 0x40000]);
+  assert.equal(inner.lf(true), true); assert.equal(u.selectedText(), "brave"); u.pointer(111, 15, true); u.pointer(-1, -1, false);
+  assert.equal(u.selectedText(), "brave world", "and moving on extends it");
+  u.pointer(47, 15, false); assert.equal(inner.ot(), true, "the pointer is over text"); u.pointer(300, 300, false); assert.equal(inner.ot(), false);
+  // Fixed-width text half scrolled out of a clip is still drawn (its width used to be left unset, and it was culled).
+  const S_VIEW = style({ w: 100, h: 20, clip: true }), S_WORD = style({ w: 60 }), T_WORD = utf8("abcdefghij");
+  assert.equal(u.frame(800, 600, 1, (ui) => { ui.row(S_VIEW); ui.scroll(30); ui.text(T_WORD, S_WORD); ui.text(T_WORD, S_WORD); ui.end(); }), 20);
+  assert.equal(u.hasSelection, false, "and a frame that draws other text where the selection was lets it go");
+  console.log("PASS @kite/gpu selectable text: drag, words, Shift, select all, what deselects, clickable rows, select: false");
+
+  frame(); u.selectAll();
+  let step = 0;
+  const selectLoop = (count: number): void => { for (let i = 0; i < count; i++) { step = (step + 1) % 60; u.pointer(47, 15, true); u.pointer(50 + step, 15 + (step & 31), true); u.pointer(-1, -1, false); frame(); } };
+  await measure(selectLoop, empty.netBytes, 20_000, 5_000);
+  const resSelect = await measure(selectLoop, empty.netBytes, 20_000, 5_000);
+  console.log(`GPU UI selecting text + frame:         GC=${resSelect.gcEvents}, netBytes=${resSelect.netBytes} B, ${resSelect.nsPerIter.toFixed(1)} ns/iter`);
+  assert.equal(resSelect.gcEvents, 0, "Expected 0 GC events while selecting"); assert.equal(resSelect.netBytes, 0, "Expected 0 net bytes while selecting");
+}
+// 13. What a mirror of the frame holds (the Tab key, a screen reader): controls and the text outside them, their
+// names and states; the focus ring; click(); label(); reduced motion.
+{
+  const u = new Ui({ fonts: [{ family: "sans-serif", size: 10 }], rootStyle: style() }), inner = u[UI_INTERNAL];
+  const S = styles({ page: { w: 400, pad: 10, gap: 4 }, row: { w: 200, h: 20, gap: 6 }, btn: { w: 80, h: 20, radius: 4 }, icon: { select: false }, scrim: { w: GROW, h: GROW }, view: { w: 100, h: 30, clip: true } });
+  const T_HEAD = utf8("Settings"), T_WIFI = utf8("Wi-Fi"), T_ON = utf8("on"), T_SAVE = utf8("Save"), T_DEL = utf8("Delete"), T_X = utf8("x"), T_CLOSE = utf8("Close"), T_FAR = utf8("Far");
+  let wifi = false, saved = 0, modal = false, x = 0;
+  const drawPage = (ui: Ui): void => {
+    ui.col(S.page);
+    ui.text(T_HEAD);                                                                  // y 10
+    ui.row(S.row, 1); wifi = ui.toggle(1, wifi); ui.text(T_WIFI); if (wifi) ui.text(T_ON); ui.end();   // y 27
+    if (ui.button(2, T_SAVE, S.btn, SELECTED)) saved++;                               // y 51
+    ui.button(3, T_DEL, S.btn, DISABLED);                                             // y 75
+    ui.row(S.row, 4); ui.label(T_CLOSE); ui.text(T_X, S.icon); ui.end();              // y 99: an icon, named by label()
+    ui.row(S.view); ui.scroll(200); ui.button(5, T_FAR, S.btn); ui.end();             // scrolled out of its clip
+    ui.bar(20, 20, S.btn); ui.shift(u.spring(9, x, 300), 0);
+    if (modal) { ui.col(S.scrim, 6); ui.label(T_X, 0, 0); ui.place(0, 0); ui.text(T_HEAD); ui.button(7, T_CLOSE, S.btn); ui.end(); }
+    ui.end();
+  };
+  const seen: string[] = [];
+  const see = (no: number, id: number, st: number, hash: number): void => { seen.push(`${id}:${st}:${inner.nm(no).replace(/\s/g, " ")}:${st & 32 ? "" : [inner.B[0], inner.B[1], inner.B[2], inner.B[3]].join(",")}`); void hash; };
+  const frame = (): string[] => { u.frame(800, 600, 1, drawPage); seen.length = 0; inner.sem(see); return seen; };
+  assert.deepEqual(frame(), [
+    "0:4:Settings:10,10,58,23",          // a text
+    "1:8:Wi-Fi:10,27,210,47",            // a toggle, off, named by the text inside it
+    "2:2:Save:10,51,90,71",              // selected
+    "3:1:Delete:10,75,90,95",            // disabled: listed, though it takes no clicks
+    "4:0:Close:10,99,210,119",           // named by its label; the icon is `select: false`
+    "5:32:Far:",                         // nothing of it shows
+  ]);
+  // click(): what a press and release on the node do, toggles included.
+  u.click(1); assert.equal(frame()[1], "1:24:Wi-Fi on:10,27,210,47"); assert.equal(wifi, true);
+  u.click(2); frame(); assert.equal(saved, 1); frame(); assert.equal(saved, 1, "once");
+  // The name's hash changes with the name, and with nothing else.
+  const hashes: number[] = [], hashOf = (no: number, id: number, st: number, hash: number): void => { hashes.push(hash); void no; void id; void st; };
+  inner.sem(hashOf); u.click(1); u.frame(800, 600, 1, drawPage); inner.sem(hashOf); u.frame(800, 600, 1, drawPage); inner.sem(hashOf);
+  assert.notEqual(hashes[1], hashes[7]); assert.deepEqual(hashes.slice(6, 12), hashes.slice(12, 18)); assert.equal(hashes[0], hashes[6]);
+  // The focus ring: one more quad, 2 px around the node, on top of everything.
+  const plain = u.frame(800, 600, 1, drawPage);
+  u.focusedId = 2; assert.equal(u.focusedId, 2);
+  const n = u.frame(800, 600, 1, drawPage), q = new Float32Array(inner.quadBuffer, 0, n * QUAD_FLOATS), qi = new Uint32Array(inner.quadBuffer, 0, n * QUAD_FLOATS), o = (n - 1) * QUAD_FLOATS;
+  assert.equal(n, plain + 1); assert.deepEqual([q[o], q[o + 1], q[o + 2], q[o + 3], qi[o + 4], qi[o + 5], qi[o + 6]], [8, 49, 84, 24, 0, 0x93c5fdff, (6 * 4) | (8 << 16)]);
+  u.focusedId = 0; assert.equal(u.frame(800, 600, 1, drawPage), plain);
+  // Under a scrim, everything else is covered (64): its own text and button are not. The scrim has an empty label:
+  // it takes the clicks, and is no control itself.
+  modal = true;
+  assert.deepEqual(frame().map((line) => line.split(":").slice(0, 3).join(":")), ["0:68:Settings", "1:72:Wi-Fi", "2:66:Save", "3:65:Delete", "4:64:Close", "5:32:Far", "0:4:Settings", "7:0:Close"]);
+  assert.equal(u.hitTest(20, 60), 6);
+  modal = false;
+  // Reduced motion: springs arrive at once.
+  frame(); x = 100; u.frame(800, 600, 1, drawPage); assert.equal(u.animating, true, "a spring takes its time");
+  x = 0; u.still = true; u.frame(800, 600, 1, drawPage); u.frame(800, 600, 1, drawPage); assert.equal(u.animating, false, "unless motion is reduced");
+  u.still = false;
+  // What scrolls itself keeps what it scrolled away: there for a screen reader, with the container's box, and brought
+  // into sight when the keyboard lands on it. A heading says so, and a range() says what it is at.
+  const S2 = styles({ list: { w: 200, h: 100, clip: true, gap: 4 }, item: { w: 180, h: 30 }, head: { heading: 2 } }), slot = new Uint32Array(1);
+  let cover = false;
+  const drawList = (ui: Ui): void => {
+    ui.col(S2.list); ui.scrollSlot(slot);
+    ui.text(T_HEAD, S2.head);                                                         // y 0; the items are 34 apart, from y 17
+    for (let i = 0; i < 8; i++) { ui.row(S2.item, 10 + i); if (i === 1) { ui.label(T_WIFI); ui.range(5, 0, 10); } else ui.text(T_SAVE); ui.end(); }
+    ui.end();
+    if (cover) { ui.col(S.scrim, 30); ui.label(T_X, 0, 0); ui.place(0, 0); ui.end(); }
+  };
+  const list = (): string[] => { u.frame(800, 600, 1, drawList); seen.length = 0; inner.sem(see); return seen; };
+  assert.deepEqual(list().slice(0, 5), ["0:516:Settings:0,0,48,13", "10:0:Save:0,17,180,47", "11:128:Wi-Fi:0,51,180,81", "12:0:Save:0,85,180,100", "13:0:Save:0,0,200,100"]);
+  inner.sem((no, id) => { if (id === 11) assert.deepEqual([inner.B[4], inner.B[5], inner.B[6]], [5, 0, 10]); void no; });
+  u.focusedId = 17; u.frame(800, 600, 1, drawList);
+  assert.deepEqual([slot[0], u.animating], [185, true], "the last item, 185 px down, is scrolled to, and another frame asked for");
+  assert.equal(list()[8], "17:0:Save:0,70,180,100"); assert.equal(u.animating, false);
+  u.focusedId = 10; list(); assert.equal(list()[1], "10:0:Save:0,8,180,38", "and back up, with 8 px to spare");
+  // Rows that fill the container's corner and middle don't cover the ones scrolled away above them: a scrim does.
+  u.focusedId = 0; slot[0] = 152; assert.equal(list()[1], "10:0:Save:0,0,200,100");
+  cover = true; assert.ok(list().every((line) => +line.split(":")[1]! & 64), "under a scrim, all of it is covered");
+  cover = false; slot[0] = 0;
+  u.say(T_HEAD, 3, 4); assert.equal(inner.sy, "ting");
+  console.log("PASS @kite/gpu mirror: names, states, covered and clipped nodes, click(), label(), focus ring, reduced motion");
+  console.log("PASS @kite/gpu mirror: scrolled-away nodes and scrolling to the focused one, headings, range(), say()");
+
+  const noop = (no: number, id: number, st: number, hash: number): void => { void no; void id; void st; void hash; };
+  const semLoop = (count: number): void => { for (let i = 0; i < count; i++) { u.focusedId = 1 + (i & 3); u.frame(800, 600, 1, drawPage); inner.sem(noop); } };
+  await measure(semLoop, empty.netBytes, 20_000, 5_000);
+  const resSem = await measure(semLoop, empty.netBytes, 20_000, 5_000);
+  console.log(`GPU UI frame + focus ring + sem():     GC=${resSem.gcEvents}, netBytes=${resSem.netBytes} B, ${resSem.nsPerIter.toFixed(1)} ns/iter`);
+  assert.equal(resSem.gcEvents, 0, "Expected 0 GC events in sem()"); assert.equal(resSem.netBytes, 0, "Expected 0 net bytes in sem()");
 }

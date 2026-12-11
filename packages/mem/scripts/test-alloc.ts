@@ -16,7 +16,6 @@ import {
   NumList,
   PAGE_SIZE,
   TextHeap,
-  compileFormat,
   decodeUtf8,
   defineStruct,
   defineTable,
@@ -24,9 +23,7 @@ import {
   fmt,
   i32,
   labels,
-  sortByF64,
-  sortByI32,
-  sortByU32,
+  sortByKey,
   staticBytes,
   str,
   text,
@@ -147,7 +144,7 @@ function verifyApiCorrectness(): void {
     "tick=2147483653 i32=-2147483648 -42 7 alpha beta\tgamma",
   );
 
-  // SoA spans via defineTable & IndexList (push, pop, peek, insertAt, removeAt)
+  // SoA spans via defineTable & IndexList (a NumList of row indexes: push, pop, at, indexOf, …)
   state.spanCount[0] = 2;
   state.spans.offset[0] = 0; state.spans.length[0] = 5;
   state.spans.offset[1] = 6; state.spans.length[1] = 4;
@@ -157,10 +154,11 @@ function verifyApiCorrectness(): void {
 
   state.nums.clear();
   for (let i = 0; i < state.nums.capacity + 5; i++) {
-    assert.equal(state.nums.push(i * 3), i < state.nums.capacity);
+    assert.equal(state.nums.push(i * 3), i < state.nums.capacity ? i + 1 : -1);
   }
   assert.equal(state.nums.count[0], state.nums.capacity);
-  assert.equal(state.nums.peek(), (state.nums.capacity - 1) * 3);
+  assert.equal(state.nums.at(-1), (state.nums.capacity - 1) * 3);
+  assert.equal(state.nums.indexOf(6), 2);
   assert.equal(state.nums.pop(), (state.nums.capacity - 1) * 3);
   assert.equal(state.nums.count[0], state.nums.capacity - 1);
 
@@ -244,7 +242,7 @@ function verifyApiCorrectness(): void {
   assert.equal(hist.undoCount, 0);
   assert.equal(hist.redoCount, 0);
 
-  // defineTable (single-row + multi-row SoA + hydrate), compileFormat, save/load
+  // defineTable (single-row + multi-row SoA + hydrate), formatting from slots, save/load
   const DemoTable = defineTable({
     step: i32(5),
     count: i32(-2147483648),
@@ -258,8 +256,7 @@ function verifyApiCorrectness(): void {
   assert.equal(row.count[0], -2147483648);
   assert.equal(row.clicks[0], 0x80000000);
 
-  const statusLine = compileFormat`clicks=${row.clicks} | step=${row.step} | count=${row.count}`;
-  statusLine(row.out);
+  row.out.clear().bytes(staticBytes("clicks=")).u32From(row.clicks).bytes(staticBytes(" | step=")).i32From(row.step).bytes(staticBytes(" | count=")).i32From(row.count);
   assert.equal(row.out.decode(), "clicks=2147483648 | step=5 | count=-2147483648");
 
   const snap = new Uint8Array(tArena.persistentBytes);
@@ -565,7 +562,8 @@ function verifyApiCorrectness(): void {
   assert.equal(hydratedSession.screen, 300 & 255);
   assert.equal(hydratedSession.selected, 0);
   assert.equal(hydratedSession.status.decode(), "Ready");
-  assert.throws(() => defineStruct({ "not valid": u8() }));
+  assert.throws(() => defineStruct({ slots: u8() }));
+  const odd = defineStruct({ "any name": u8(7) }).alloc(new Arena(1)); odd["any name"]++; assert.equal(odd.slots["any name"][0], 8);
 
   // FixedString.popChar removes whole UTF-8 characters; str() accepts any Bytes
   const popArena = new Arena(1);
@@ -589,7 +587,7 @@ function verifyApiCorrectness(): void {
   assert.equal(autoPool.label.equals(r0, popStr), true);
   assert.equal(labels({ ok: "OK" }).ok.length, 2);
 
-  // Comparator-free sorts (sortByI32, sortByU32, sortByF64, IndexList.sortByKey) for <=16 and >16, asc & desc
+  // Comparator-free sorts (sortByKey, IndexList.sortByKey) over three kinds of key, for <=16 and >16, asc & desc
   const sortArena = new Arena(2);
   const sortList = new IndexList(sortArena, 32);
   const keysI32 = sortArena.view(Int32Array, 32);
@@ -623,11 +621,11 @@ function verifyApiCorrectness(): void {
   }
   // Direct standalone sortBy* calls
   const rawIdx = new Uint32Array([3, 1, 2, 0]);
-  sortByI32(rawIdx, 4, keysI32, true);
+  sortByKey(rawIdx, 4, keysI32, true);
   for (let i = 1; i < 4; i++) assert.ok(keysI32[rawIdx[i - 1]!]! <= keysI32[rawIdx[i]!]!);
-  sortByU32(rawIdx, 4, keysU32, false);
+  sortByKey(rawIdx, 4, keysU32, false);
   for (let i = 1; i < 4; i++) assert.ok(keysU32[rawIdx[i - 1]!]! >= keysU32[rawIdx[i]!]!);
-  sortByF64(rawIdx, 4, keysF64, true);
+  sortByKey(rawIdx, 4, keysF64, true);
   for (let i = 1; i < 4; i++) assert.ok(keysF64[rawIdx[i - 1]!]! <= keysF64[rawIdx[i]!]!);
 
   // NumList: array-like numeric list
@@ -640,7 +638,8 @@ function verifyApiCorrectness(): void {
   assert.equal(nl.push(7), 5, "push returns the new length");
   assert.deepEqual(Array.from(nl.items.subarray(0, nl.length)), [5, -1.5, 3, 9, 7]);
   assert.equal(nl.at(-1), 7); assert.equal(nl.at(5), undefined);
-  assert.equal(nl.indexOf(3), 2); assert.equal(nl.includes(42), false);
+  assert.equal(nl.indexOf(3), 2); assert.equal(nl.includes(42), false); assert.equal(nl.includes(NaN), false);
+  { const at = nl.push(NaN); assert.equal(nl.includes(NaN), true, "like Array.includes, it finds NaN"); nl.removeAt(at - 1); }
   nl.sortAsc(); assert.deepEqual(Array.from(nl.items.subarray(0, 5)), [-1.5, 3, 5, 7, 9]);
   nl.sortDesc(); assert.deepEqual(Array.from(nl.items.subarray(0, 5)), [9, 7, 5, 3, -1.5]);
   nl.sortBy((a, b) => Math.abs(a - 4) - Math.abs(b - 4)); assert.deepEqual(Array.from(nl.items.subarray(0, 2)).sort(), [3, 5]);
@@ -892,7 +891,6 @@ async function main(): Promise<void> {
   const benchSchemaArena = new Arena(1);
   const benchRow = BenchSchema.alloc(benchSchemaArena, 1);
   benchSchemaArena.seal();
-  const benchCompiledFmt = compileFormat`${benchRow.tick},${benchRow.signed}`;
   const benchStruct = defineStruct({ count: u32(), selected: i32(-1), ratio: f64() }).alloc(new Arena(1));
   let fmtSink = 0;
 
@@ -1030,12 +1028,12 @@ async function main(): Promise<void> {
       },
     },
     {
-      name: "defineTable + compileFormat (hi u32)",
+      name: "defineTable + format from slots (hi u32)",
       expectZeroAlloc: true,
       runLoop: (iters) => {
         for (let iter = 0; iter < iters; iter++) {
           benchRow.tick[0]++;
-          benchCompiledFmt(benchRow.log);
+          benchRow.log.clear().u32From(benchRow.tick).byte(44).i32From(benchRow.signed);
         }
       },
     },

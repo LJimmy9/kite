@@ -32,46 +32,6 @@ export interface History {
 export const chk = (ok: boolean): void => { if (!ok) throw RangeError(); };
 export const pos = (n: number): void => chk(Number.isInteger(n) && n > 0);
 
-/** History for a persistent region of at most 64 bytes, copied as Int32 words (3 words unrolled). */
-class SmallHistory implements History {
-  private declare undos: number;
-  private declare total: number;
-  private declare cursor: number;
-  private declare readonly mask: number;
-  private declare readonly isPowerOfTwo: boolean;
-  private declare readonly live: Int32Array;
-  private declare readonly steps: Int32Array;
-
-  constructor(buffer: ArrayBuffer, words: number, capacity: number) {
-    this.mask = capacity - 1; this.isPowerOfTwo = !(capacity & this.mask);
-    this.live = new Int32Array(buffer, 0, words); this.steps = new Int32Array(capacity * words); this.reset();
-  }
-  get capacity(): number { return this.mask + 1; }
-  get byteLength(): number { return this.steps.byteLength; }
-  get undoCount(): number { return this.undos; }
-  get redoCount(): number { return this.total - this.undos; }
-
-  private move(direction: number): true {
-    const m = this.mask, next = this.cursor + direction;
-    const c = this.isPowerOfTwo ? next & m : next < 0 ? m : next > m ? 0 : next;
-    const live = this.live, steps = this.steps, w = live.length, base = c * w;
-    this.cursor = c; this.undos += direction;
-    if (w === 3) { live[0] = steps[base]!; live[1] = steps[base + 1]!; live[2] = steps[base + 2]!; }
-    else for (let i = 0; i < w; i++) live[i] = steps[base + i]!;
-    return true;
-  }
-  commit(): void {
-    const m = this.mask, next = this.cursor + 1, c = this.isPowerOfTwo ? next & m : next > m ? 0 : next;
-    const live = this.live, steps = this.steps, w = live.length, base = c * w;
-    this.cursor = c; if (this.undos < m) this.undos++; this.total = this.undos;
-    if (w === 3) { steps[base] = live[0]!; steps[base + 1] = live[1]!; steps[base + 2] = live[2]!; }
-    else for (let i = 0; i < w; i++) steps[base + i] = live[i]!;
-  }
-  undo(): boolean { return this.undos > 0 && this.move(-1); }
-  redo(): boolean { return this.undos < this.total && this.move(1); }
-  reset(): void { this.cursor = this.undos = this.total = 0; this.steps.set(this.live); }
-}
-
 /** History for any persistent region, copied with TypedArray.set (Float64 words when 8-byte aligned). */
 function bulkHistory(buffer: ArrayBuffer, byteLength: number, capacity: number): History {
   const View = byteLength & 7 ? Uint8Array : Float64Array, words = byteLength / View.BYTES_PER_ELEMENT, last = capacity - 1;
@@ -154,7 +114,6 @@ export class Arena {
    */
   history(capacity: number): History {
     pos(capacity); chk(capacity > 1);
-    const n = this.persistent.length;
-    return n <= 64 && !(n & 3) ? new SmallHistory(this.buffer, n >> 2, capacity) : bulkHistory(this.buffer, n, capacity);
+    return bulkHistory(this.buffer, this.persistent.length, capacity);
   }
 }

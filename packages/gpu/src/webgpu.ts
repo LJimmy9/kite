@@ -51,10 +51,11 @@ interface MountHooks {
    */
   readonly onPointer?: (e: PointerEvent, ui: Ui) => boolean;
   /**
-   * Keys pressed outside text inputs; return true to redraw. Keys typed into an `<input>`, `<textarea>`, `<select>`
-   * or contenteditable element never arrive here; listen on `window` yourself for shortcuts that must work there.
+   * Keys pressed outside text inputs; return true to redraw (and to keep Page Up/Down, Home and End from scrolling).
+   * Keys typed into an `<input>`, `<textarea>`, `<select>` or contenteditable element never arrive here; listen on
+   * `window` yourself for shortcuts that must work there.
    */
-  readonly onKeyDown?: (e: KeyboardEvent) => boolean;
+  readonly onKeyDown?: (e: KeyboardEvent, ui: Ui) => boolean;
   /** `"webgl2"` draws with WebGL2 even where the browser has WebGPU (to see or test the fallback). Left out, WebGPU is used wherever there is one. */
   readonly api?: Renderer["api"];
 }
@@ -67,8 +68,9 @@ export interface MountedApp {
   readonly api: Renderer["api"];
   /**
    * Keeps a DOM element (a native `<input>`, say) over interactive node `id`: after every frame it is moved and
-   * sized to the node's visible box, and hidden while the node isn't drawn. Give the element `position: absolute`
-   * in the canvas's offset parent.
+   * sized to the node's visible box, and hidden while the node isn't drawn. Give the element `position: absolute`.
+   * It becomes the node's place in the Tab order and for a screen reader, so name it (a `<label>`, `aria-label`),
+   * and is moved into the mirror, the element mount() puts after the canvas.
    */
   pin(el: HTMLElement, id: number): void;
 }
@@ -185,23 +187,61 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   const ui = "ui" in opts ? opts.ui : new Ui(opts);
   let ren = await createRenderer(canvas, ui, opts.api);
   const { draw, onFrame, onWheel, onKeyDown, onPointer } = opts, P = performance, inn = ui[UI_INTERNAL];
-  const pins: { e: HTMLElement; i: number; b: Float32Array }[] = [], box = new Float32Array(4);
-  let vw = 1, vh = 1, dpr = 1, dirty = 1, raf = 0, dead = 0, cur = 0, wake = 0;
-  // Moves each pinned element onto its node's box; the DOM is touched only when the box changed.
-  const pin = () => {
-    for (let i = 0; i < pins.length; i++) {
-      const { e, b } = pins[i]!, on = ui.hitRect(pins[i]!.i, box), s = e.style;
-      if (e.hidden === on) e.hidden = !on;
-      if (on && (box[0] !== b[0] || box[1] !== b[1] || box[2] !== b[2] || box[3] !== b[3])) {
-        b.set(box);
-        s.left = canvas.offsetLeft + box[0]! + "px"; s.top = canvas.offsetTop + box[1]! + "px"; s.width = box[2] + "px"; s.height = box[3] + "px";
-      }
+  // The mirror: what the Tab key and a screen reader get of a canvas. Over each node that can be pressed lies an
+  // invisible <button> (or the element pinned to it), over each text outside one a <span>, in draw order, brought up
+  // to date a moment after the frames. Focus on a button is the Ui's, which draws the ring; a click on one (Enter,
+  // Space, a screen reader's) clicks the node. Each has a record: its element, key (the id; texts count down from
+  // -1), box, whether it is the mirror's own, and the name hash, state and pass it was last given.
+  type Rec = { e: HTMLElement; i: number; b: Float32Array; m: number; h: number; s: number; t: number };
+  const pins: Rec[] = [], recs = new Map<number, Rec>(), box = new Float32Array(4), root = document.createElement("div");
+  // What ui.say() is given goes into `live`, which a screen reader reads out whenever its text changes.
+  const unseen = "position:absolute;margin:0;padding:0;border:0;opacity:0;overflow:hidden;user-select:none;pointer-events:none", live = root.appendChild(document.createElement("div"));
+  let vw = 1, vh = 1, dpr = 1, dirty = 1, raf = 0, dead = 0, cur = "", wake = 0, due = 0, pass = 0, texts = 0, prev: HTMLElement | null = null;
+  const rec = (i: number, e: HTMLElement, m: number): Rec => {
+    const r = { e, i, b: new Float32Array(4).fill(-1), m, h: -1, s: -1, t: 0 };
+    if (m) { e.style.cssText = unseen; e.dataset.k = "" + i; }
+    recs.get(i)?.e.remove(); recs.set(i, r);
+    return r;
+  };
+  const put = (r: Rec, on: boolean) => {
+    const { e, b } = r, s = e.style;
+    if (e.hidden === on) e.hidden = !on;
+    if (on && (box[0] !== b[0] || box[1] !== b[1] || box[2] !== b[2] || box[3] !== b[3])) {
+      b.set(box); s.left = box[0] + "px"; s.top = box[1] + "px"; s.width = box[2] + "px"; s.height = box[3] + "px";
     }
   };
+  const see = (no: number, id: number, st: number, hash: number) => {
+    const key = st & 4 ? --texts : id, r = recs.get(key) ?? rec(key, document.createElement(st & 4 ? "span" : "button"), 1), e = r.e, B = inn.B;
+    const next = prev ? prev.nextSibling : root.firstChild;
+    if (next !== e) root.insertBefore(e, next);
+    prev = e; r.t = pass; if (!r.m) return;
+    box[0] = B[0]!; box[1] = B[1]!; box[2] = B[2]! - B[0]!; box[3] = B[3]! - B[1]!; put(r, !(st & 32));
+    if (r.h !== hash) { r.h = hash; e.textContent = inn.nm(no); if (st & 128) e.ariaLabel = e.textContent; }   // a slider isn't named by what is in it
+    if (r.s !== st) {
+      r.s = st; e.inert = !!(st & 64); (e as HTMLButtonElement).disabled = !!(st & 1);
+      e.role = st >> 8 ? "heading" : st & 128 ? "slider" : st & 8 ? "switch" : null; e.ariaLevel = st >> 8 ? "" + (st >> 8) : null;
+      e.ariaChecked = st & 8 ? "" + !!(st & 16) : null; e.ariaCurrent = st & 2 ? "true" : null;
+    }
+    if (st & 128 && e.ariaValueNow !== "" + B[4]) { e.ariaValueNow = "" + B[4]; e.ariaValueMin = "" + B[5]; e.ariaValueMax = "" + B[6]; }
+  };
+  const gone = (r: Rec, key: number) => { if (r.t !== pass && r.m) { r.e.remove(); recs.delete(key); if (key === ui.focusedId) ui.focusedId = 0; } };
+  const mirror = () => {
+    due = texts = 0; prev = null; pass++; inn.sem(see); recs.forEach(gone);
+    if (inn.sy) { live.textContent = inn.sy; inn.sy = ""; }
+    // The Ui's focus becomes the page's. A node the app moved it to (ui.focusedId = id) that can't take it yet (not
+    // drawn, still under a closing sheet) gets it as soon as it can; the covered node it left takes nothing with it.
+    const f = recs.get(ui.focusedId);
+    if (f?.m && document.activeElement !== f.e) f.e.focus({ preventScroll: true });
+  };
+  // The cursor says what a press would do: a hand over what can be pressed, an I-beam over text that can be selected.
+  const look = () => { const c = ui.hoveredId ? "pointer" : inn.ot() ? "text" : "default"; if (c !== cur) canvas.style.cursor = cur = c; };
+  // Moves each pinned element onto its node's box, every frame; the DOM is touched only when the box changed.
+  const pin = () => { for (let i = 0; i < pins.length; i++) put(pins[i]!, ui.hitRect(pins[i]!.i, box)); };
   const sync = () => {
     dpr = devicePixelRatio || 1;
     const r = canvas.getBoundingClientRect(), f = (k: "width" | "height") => { const p = Math.round(r[k] * dpr) || 1; if (canvas[k] !== p) canvas[k] = p; return p / dpr; };
     vw = f("width"); vh = f("height");
+    root.style.cssText = `position:absolute;left:${canvas.offsetLeft}px;top:${canvas.offsetTop}px`;
   };
   const renderNow = () => {
     // Also runs outside requestAnimationFrame (a click draws at once): the frame that was asked for is then
@@ -212,9 +252,7 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     // Hover what the frame moved under a still pointer; keep drawing while anything is in motion; otherwise come
     // back when draw asked to (animate(ms)).
     if (inn.h() || ui.animating) inv(); else if (inn.B[16]) wake = window.setTimeout(inv, inn.B[16] - t0);
-    const hv = +!!ui.hoveredId;
-    if (hv !== cur) canvas.style.cursor = (cur = hv) ? "pointer" : "default";
-    pin();
+    look(); pin(); due ||= window.setTimeout(mirror, 100);
     onFrame?.(P.now() - t0, q);
   };
   const inv = inn.Z = () => { if (!dead) { dirty = 1; raf ||= requestAnimationFrame(renderNow); } };
@@ -244,7 +282,7 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   }
   let tid = -1, tx = 0, ty = 0, tdr = 0, tt = 0, vx = 0, vy = 0, fr = 0, ft = 0, hold = 0;
   // A finger has rested on a node that asked for a hold (ui.drag(id, ms), ui.toggle()): its drag or sweep begins.
-  const lift = () => { hold = 0; if (inn.lf()) inv(); };
+  const lift = () => { hold = 0; if (inn.lf(true)) inv(); };
   // Momentum after a touch drag: px/ms decaying by 0.4% per ms, through the same path as the drag, until it stops.
   const fling = (t: number) => {
     const dt = t - ft, k = .996 ** dt, dx = (vx *= k) * dt, dy = (vy *= k) * dt; ft = t; fr = 0;
@@ -267,10 +305,10 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
         const dx = tx - e.offsetX, dy = ty - e.offsetY;
         // Past 6 px the touch scrolls, unless it began on something dragged or swept (ui.drag(), ui.toggle()).
         // One of those that asked for a hold has it cut short by a swipe that could not be a scroll: sideways
-        // (touch scrolls up and down), or where nothing under the finger can scroll.
+        // (touch scrolls up and down), or where nothing under the finger can scroll. Text always waits for the rest.
         if (!tdr && (!inn.dg || hold) && dx * dx + dy * dy > 36) {
           clearTimeout(hold);
-          if (hold && !onWheel && (dx * dx > dy * dy || !inn.cs())) { hold = 0; inn.lf(); }
+          if (hold && !onWheel && !(inn.dh & 0x40000) && (dx * dx > dy * dy || !inn.cs())) { hold = 0; inn.lf(); }
           else { hold = 0; tdr = 1; if (ui.pointer(-1, -1, false)) inv(); }
         }
         if (hold) return;
@@ -289,7 +327,8 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     if (t === "l" || t === "c") { if (ui.pointer(-1, -1, false)) inv(); }
     else if (t === "m" || !e.button) {
       if (d) canvas.setPointerCapture(e.pointerId);
-      if (ui.pointer(e.offsetX, e.offsetY, d || (t === "m" && !!(e.buttons & 1)))) t === "u" && ui.clickedId ? (dirty = 1, renderNow()) : inv();
+      if (ui.pointer(e.offsetX, e.offsetY, d || (t === "m" && !!(e.buttons & 1)), d && e.shiftKey)) t === "u" && ui.clickedId ? (dirty = 1, renderNow()) : inv();
+      else if (!touch) look();
       if (touch && d && inn.dh & 0xffff) hold = window.setTimeout(lift, inn.dh & 0xffff);
       // A lifted finger hovers nothing, so hover styles don't stick after a tap.
       if (touch && t === "u" && ui.pointer(-1, -1, false)) inv();
@@ -302,19 +341,35 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     const k = e.deltaMode ? 32 : 1, dy = e.deltaY * k;
     if (ui.wheel(e.offsetX, e.offsetY, dy) || onWheel?.(e.deltaX * k, dy, ui.hoveredId, e)) { e.preventDefault(); inv(); }
   }, canvas, true);
-  if (onKeyDown) on<KeyboardEvent>("keydown", e => {
-    const el = e.target as HTMLElement | null, t = el?.tagName;
-    if (t === "INPUT" || t === "TEXTAREA" || t === "SELECT" || el?.isContentEditable) return;
-    if (onKeyDown(e)) inv();
+  // Text selected on the canvas is the page's selection as far as the keyboard goes: a second and a third click
+  // select the word and the whole text, Ctrl/Cmd+A everything, and Ctrl/Cmd+C copies it. Not while typing into
+  // an element of the page, which has a selection of its own.
+  const typing = (e: Event) => { const el = e.target as HTMLElement | null, t = el?.tagName; return t === "INPUT" || t === "TEXTAREA" || t === "SELECT" || !!el?.isContentEditable; };
+  on<MouseEvent>("click", e => { if (e.detail > 1 && (ui.hitTest(e.offsetX, e.offsetY), inn.su(e.detail > 2 ? 2 : 1))) inv(); });
+  on<ClipboardEvent>("copy", e => { const text = typing(e) ? "" : ui.selectedText(); if (text) { e.clipboardData?.setData("text/plain", text); e.preventDefault(); } }, document, true);
+  // What onKeyDown leaves of Page Up, Page Down, Home and End scrolls what scrolls itself: under the pointer, or with
+  // the keyboard on a node and the pointer away, in the middle of the canvas.
+  on<KeyboardEvent>("keydown", e => {
+    const k = e.key, B = inn.B, over = B[9]! >= 0, dy = (k === "PageDown" ? .9 : k === "PageUp" ? -.9 : k === "End" ? 1e5 : k === "Home" ? -1e5 : 0) * vh;
+    if (typing(e)) return;
+    if ((e.ctrlKey || e.metaKey) && k === "a") { ui.selectAll(); e.preventDefault(); }
+    if (onKeyDown?.(e, ui)) inv();
+    else if (dy && (over || ui.focusedId) && (ui.wheel(over ? B[9]! : vw / 2, over ? B[10]! : vh / 2, dy) || onWheel?.(0, dy, ui.hoveredId))) { e.preventDefault(); inv(); }
   }, self, true);
+  const own = (e: Event) => +((e.target as HTMLElement).dataset.k ?? 0);
+  on<Event>("click", e => { if (own(e) > 0 && (e.target as HTMLElement).role !== "slider") ui.click(own(e)); }, root);
+  on<Event>("focusin", e => { ui.focusedId = own(e) > 0 ? own(e) : 0; }, root);
+  on<Event>("focusout", e => { if (ui.focusedId === own(e)) ui.focusedId = 0; }, root);
+  const calm = matchMedia("(prefers-reduced-motion: reduce)"), still = () => { ui.still = calm.matches; };
+  on<Event>("change", still, calm); still();
   if (inn.a.cv) on<Event>("contextrestored", () => ink(8), inn.a.cv);
   // A page coming back to the foreground draws once: a phone may have dropped what the canvas showed.
   on<Event>("visibilitychange", () => { if (!document.hidden) inv(); }, document);
   const ro = new ResizeObserver(() => { sync(); inv(); });
-  ro.observe(canvas); sync(); inn.z(dpr); renderNow();
+  live.ariaLive = "polite"; live.style.cssText = unseen; canvas.after(root); ro.observe(canvas); sync(); inn.z(dpr); renderNow();
   return {
     ui, invalidate: inv, get api() { return ren.api; },
-    pin(e, i) { pins.push({ e, i, b: new Float32Array(4).fill(-1) }); pin(); },
-    destroy() { if (dead) return; dead = 1; if (inn.Z === inv) inn.Z = null; clearTimeout(wake); clearTimeout(hold); cancelAnimationFrame(raf); cancelAnimationFrame(fr); ro.disconnect(); ac.abort(); ren.destroy(); },
+    pin(e, i) { pins.push(rec(i, e, 0)); root.append(e); pin(); },
+    destroy() { if (dead) return; dead = 1; if (inn.Z === inv) inn.Z = null; clearTimeout(wake); clearTimeout(hold); clearTimeout(due); cancelAnimationFrame(raf); cancelAnimationFrame(fr); ro.disconnect(); ac.abort(); ren.destroy(); root.remove(); },
   };
 }

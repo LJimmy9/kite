@@ -12,16 +12,19 @@ const KP = [...S];
 export const KERN_PAIR_COUNT = KP.length;
 
 export interface FontAtlas {
-  readonly stride: number; readonly lh: Float32Array; readonly sh: Uint8Array; readonly ff: Uint8Array;
-  readonly kernBase: Int32Array; readonly ma: Float32Array; readonly fo: Int32Array;
+  readonly stride: number; readonly lh: Float32Array; readonly sh: Uint8Array;
+  readonly kernBase: Int32Array; readonly fo: Int32Array;
   readonly cv: HTMLCanvasElement | null; readonly w: number; readonly advances: Float32Array;
   /** The fonts and extra characters it was built from; characters text used that have no glyph yet; glyphs lost to a full atlas. */
   readonly fs: readonly FontSpec[]; readonly xs: string; mx: string; lo: number;
   g: Float32Array; gu: Int32Array; kern: Float32Array; h: number; d: number; id: number;
   rb(dpr: number): void;
   dc(b: Uint8Array, i: number, e: number): number;
-  measureUtf8(f: number, b: Uint8Array, o: number, l: number): number;
-  mi(f: number, b: Uint8Array, o: number, l: number, out: Float32Array, oi: number): void;
+  /**
+   * Measures `l` bytes of `b` from `o` in font `f` into out[oi] (CSS pixels), kerned. It stops before the first
+   * character whose middle is past `stop` device pixels, and returns the offset it reached: the caret nearest there.
+   */
+  mi(f: number, b: Uint8Array, o: number, l: number, out: Float32Array, oi: number, stop?: number): number;
 }
 
 const { ceil: C, round: R, max: X, abs: A } = Math;
@@ -40,8 +43,8 @@ export const FontAtlas = {
     if (cv) { cv.width = W; cv.height = H; }
     const ex = new Uint32Array([...new Set("−·" + extras)].map(c => c.codePointAt(0)!).filter(c => c >= 128));
     const n = fs.length, st = 128 + ex.length;
-    const lh = F(n), fSh = new Uint8Array(n), fF = new Uint8Array(n), kB = new Int32Array(n), fo = new Int32Array(n);
-    const mA = F(n), adv = F(n * st), tmp = F(1);
+    const lh = F(n), fSh = new Uint8Array(n), kB = new Int32Array(n), fo = new Int32Array(n);
+    const adv = F(n * st);
     let kA = F(0);
 
     const dc = (b: Uint8Array, i: number, e: number): number => {
@@ -53,22 +56,23 @@ export const FontAtlas = {
       if (x < 0 && !self.lo && c < 0x110000) { const ch = String.fromCodePoint(c); if (!self.mx.includes(ch)) self.mx += ch; }
       return ((x < 0 ? 63 : 128 + x) << 3) | m;
     };
-    const mi = (f: number, b: Uint8Array, o: number, l: number, out: Float32Array, oi: number): void => {
+    const mi = (f: number, b: Uint8Array, o: number, l: number, out: Float32Array, oi: number, stop = 1e9): number => {
       const ab = f * st, kb = kB[f]!, e = o + l;
       let w = 0, i = o, p = -1;
       for (; i < e; ) {
-        let s = b[i]!;
+        const at = i; let s = b[i]!;
         if (s < 128) i++; else { const d = dc(b, i, e); s = d >>> 3; i += d & 7; }
         if (kb >= 0 && p > 31 && p < 128 && s > 31 && s < 128) w += kA[kb + (p - 32) * 96 + s - 32]!;
+        if (w + adv[ab + s]! * .5 > stop) { i = at; break; }
         w += adv[ab + s]!; p = s;
       }
       out[oi] = w * self.id;
+      return i;
     };
 
     const self: FontAtlas = {
-      stride: st, lh, sh: fSh, ff: fF, kernBase: kB, ma: mA, fo, fs, xs: extras, mx: "", lo: 0,
+      stride: st, lh, sh: fSh, kernBase: kB, fo, fs, xs: extras, mx: "", lo: 0,
       cv, w: cv ? W : 1, advances: adv, g: kA, gu: fo, kern: kA, h: 1, d: 0, id: 1, dc, mi,
-      measureUtf8: (f, b, o, l) => (mi(f, b, o, l, tmp, 0), tmp[0]!),
       rb(d: number) {
         const inv = 1 / d; self.d = d; self.id = inv;
         let tot = 0, pN = 0, px = 1, py = 1, rh = 0, fb = 0, lost = 0;
@@ -79,14 +83,12 @@ export const FontAtlas = {
         const M = (s: string) => ctx!.measureText(s), sF = (s: FontSpec) => (ctx!.font = `${s.style ?? "normal"} ${s.weight ?? 400} ${s.size * d}px ${s.family}`);
         const refs: Record<string, number> = {}, fk = (s: FontSpec) => (s.style ?? "") + (s.weight ?? 400) + s.family;
         // Rasterizes characters [from, to) of font f (whose canvas font is set) at its record base and baseline ap[f].
-        // Returns the shared ASCII advance when uA starts at -2 (monospace detection), -1 otherwise.
-        const ap = F(n), ras = (f: number, from: number, to: number, uA: number): number => {
+        const ap = F(n), ras = (f: number, from: number, to: number): void => {
           const sh = fSh[f]!, ph = 1 << sh, ab = f * st, fb = fo[f]!, aPx = ap[f]!;
           for (let i = from; i < to; i++) {
             const cp = i < 128 ? i : ex[i - 128]!, ch = String.fromCodePoint(cp), m = M(ch), mw = m.width;
             const lf = C(m[bL]), tp = C(m[bA]), cw = X(1, lf + C(m[bR]) + +(ph > 1)) + 4, chH = X(1, tp + C(m[bD])) + 4;
             adv[ab + i] = mw;
-            if (uA !== -1) uA = uA === -2 ? mw : mw === uA ? uA : -1;
             for (let p = 0; p < ph; p++) {
               const o = fb + (((i << sh) + p) << 3); g[o] = mw;
               if (cp === 32 || cp === 127) continue;
@@ -102,14 +104,13 @@ export const FontAtlas = {
               gu[o + 5] = px | (py << 16); px += cw + 1; if (chH > rh) rh = chH;
             }
           }
-          return uA;
         };
         for (let f = 0; f < n; f++) {
           const sp = fs[f]!, fp = sp.size * d, sh = fSh[f]!, ab = f * st;
-          fo[f] = fb; kB[f] = -1; mA[f] = fF[f] = 0;
+          fo[f] = fb; kB[f] = -1;
           if (!ctx) {
             const l = sp.lineHeight ?? C(sp.size * 1.25), ax = fp * .6, wC = X(1, R(ax)) * inv, hC = X(1, R(fp)) * inv, gy = R(l * .12 * d) * inv;
-            lh[f] = l; fF[f] = 1; mA[f] = ax * inv;
+            lh[f] = l;
             for (let i = 32; i < st; i++) { const o = fb + (i << 3); g[o] = adv[ab + i] = ax; if (i > 32) { g[o + 2] = gy; g[o + 3] = wC; g[o + 4] = hC; } }
           } else {
             sF(sp);
@@ -121,14 +122,13 @@ export const FontAtlas = {
             const rf = M("Hg"), asc = rf[bA] || fp * .78, desc = rf[bD] || fp * .22;
             const l = sp.lineHeight ?? C((asc + desc) * inv * 1.15);
             lh[f] = l; ap[f] = R((l * d + asc - desc) * .5);
-            const uA = ras(f, 32, 128, prop ? -1 : -2);
-            if (uA > 0) mA[f] = uA * inv;
+            ras(f, 32, 128);
           }
           fb += (st << sh) << 3;
         }
         if (!ctx) return;
         // Extra characters after every font's ASCII, so a full atlas loses the rarest glyphs, not whole fonts.
-        if (st > 128) for (let f = 0; f < n; f++) { sF(fs[f]!); ras(f, 128, st, -1); }
+        if (st > 128) for (let f = 0; f < n; f++) { sF(fs[f]!); ras(f, 128, st); }
         self.lo = lost;
         if (lost) console.warn(`kite: font atlas full at devicePixelRatio ${d}; ${lost} glyphs won't draw. Use fewer or smaller fonts.`);
         const hh = X(64, (py + rh + 64) & ~63); self.h = hh > H ? H : hh;

@@ -114,6 +114,23 @@ export async function click(page: Cdp, x: number, y: number): Promise<void> {
 export const wheel = (page: Cdp, x: number, y: number, deltaY: number, deltaX = 0): Promise<Json> =>
   page.send("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX, deltaY });
 
+/** A function that allocated during a heap sample: `at` is its name, file and line; `via` the calls that led to it. */
+export interface AllocSite { fn: string; file: string; at: string; bytes: number; via: string }
+/** Samples every allocation made while `during` runs (objects a GC has collected since too): the functions that allocated, largest first. */
+export async function sampleHeap(cdp: Cdp, samplingInterval: number, during: () => Promise<unknown>): Promise<AllocSite[]> {
+  type Node = { callFrame: { functionName: string; url: string; lineNumber: number }; selfSize: number; children?: Node[] };
+  await cdp.send("HeapProfiler.enable");
+  await cdp.send("HeapProfiler.startSampling", { samplingInterval, includeObjectsCollectedByMinorGC: true, includeObjectsCollectedByMajorGC: true });
+  await during();
+  const { profile } = await cdp.send<{ profile: { head: Node } }>("HeapProfiler.stopSampling"), sites = new Map<string, AllocSite>();
+  (function walk(n: Node, path: string[]): void {
+    const f = n.callFrame, file = f.url.replace(/^.*\//, ""), at = `${f.functionName || "(anonymous)"} ${file}:${f.lineNumber + 1}`, here = [...path, at];
+    if (n.selfSize) { const s = sites.get(at) ?? { fn: f.functionName, file, at, bytes: 0, via: here.slice(-4).join(" > ") }; s.bytes += n.selfSize; sites.set(at, s); }
+    for (const c of n.children ?? []) walk(c, here);
+  })(profile.head, []);
+  return [...sites.values()].sort((a, b) => b.bytes - a.bytes);
+}
+
 /** Collects console messages and uncaught errors from the page as text lines. */
 export function captureConsole(page: Cdp): string[] {
   const lines: string[] = [];

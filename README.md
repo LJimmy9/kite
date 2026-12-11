@@ -23,9 +23,9 @@ The Ui never takes JS strings: make text with `labels()`, `staticBytes()` or `fm
 
 ## Workspace Layout
 
-- **`packages/mem`** (`@kite/mem`): Standalone allocation-free memory & data primitives (`Arena`, `History`, `defineStruct`, `defineTable` (with `.pool()` for rows added and removed at runtime, and `.list()` for rows used like an array of objects), `FixedString`, `FrameTextWriter`, `compileFormat`, `TextHeap`, `IndexList`, `NumList`, `ByteRing`, `sortU32`, `staticBytes`, `labels`, `decodeUtf8`, `encodeUtf8Into`, `fmt`). Each package's `scripts/test-alloc.ts` verifies zero steady-state allocation with V8.
+- **`packages/mem`** (`@kite/mem`): Standalone allocation-free memory & data primitives (`Arena`, `History`, `defineStruct`, `defineTable` (with `.pool()` for rows added and removed at runtime, and `.list()` for rows used like an array of objects), `FixedString`, `FrameTextWriter`, `TextHeap`, `IndexList`, `NumList`, `ByteRing`, `sortU32`, `sortByKey`, `staticBytes`, `labels`, `decodeUtf8`, `encodeUtf8Into`, `fmt`). Each package's `scripts/test-alloc.ts` verifies zero steady-state allocation with V8.
 - **`packages/gpu`** (`@kite/gpu`): Standalone allocation-free immediate-mode UI for WebGPU, with a WebGL2 fallback (`Ui`, `style`, `styles`, `createRenderer`, `mount`, `FIT`/`GROW`/`START`/`CENTER`/`END`/`STRETCH`/`BETWEEN`/`DISABLED`/`SELECTED`/`AUTO`) — flat typed style bank, 2-pass flex layout, direct UTF-8 4-phase ClearType glyph emission, shadows and gradients, springs and layout animation without animation state ([Motion](#motion)), 1 instanced draw call when dirty, `0` frames/sec when idle. `Ui.frame()` throws if a draw leaves a `row()`/`col()` open or calls `end()` too often.
-- **`demo/`** and **`demo.html`**: five small UIs on one canvas (switches and checkboxes that set in one sweep, a form with a text field, a select, a slider and radios, a drag-to-reorder list, an animated chart, confetti, toasts and a bottom sheet) in about 460 lines, `demo/demo.ts`, laid out for a desktop window and for a phone. `npm run demo` packs it with the library into the one standalone file `demo.html`: open it in any current browser. Its fourth switch changes renderer, WebGPU or WebGL2, on the running page. Its source is the page's source.
+- **`demo/`** and **`demo.html`**: five small UIs on one canvas (switches and checkboxes that set in one sweep, a form with a text field, a select, a slider and radios, a drag-to-reorder list, an animated chart, confetti, toasts and a bottom sheet) in about 470 lines, `demo/demo.ts`, laid out for a desktop window and for a phone. `npm run demo` packs it with the library into the one standalone file `demo.html`: open it in any current browser. Its fourth switch changes renderer, WebGPU or WebGL2, on the running page. Its source is the page's source.
 - **`scripts/`**: `build-demo.ts`; `check-demo.ts` drives `demo.html` in headless Chrome over the DevTools Protocol (frames, idle, input, allocations); `heap-profile.ts` finds what allocates in a Node process through the inspector; `metrics.ts` counts lines and branches; `cdp.ts` is the dependency-free protocol client they share.
 
 ## Examples
@@ -223,7 +223,7 @@ canvas's `mousedown`, or clicking the canvas takes focus from the input (and blu
 
 ```ts
 const app = await mount(canvas, { fonts, draw });  // in draw: ui.bar(-1, -1, S.searchBox, ID.SEARCH)
-app.pin(search, ID.SEARCH);                        // `search` is position: absolute; it follows the box, hidden when the box isn't drawn
+app.pin(search, ID.SEARCH);                        // `search` is position: absolute; it is moved in after the canvas, follows the box, and is hidden when the box isn't drawn
 ```
 
 An element is always above the canvas, which matters twice. Anything you draw over the page (a sheet, a menu) is
@@ -245,8 +245,43 @@ of each.
   `hitRect()` on a click or while dragged; rail, fill and thumb are three `sprite()`s.
 - **Saying what is missing:** `ui.shift(ui.spring(key, 0, 350, 0.85, 10), 0)` for the frames after a failed submit
   is a shake: the spring starts 10 px off and bounces home.
-- **Not there yet:** Tab and focus rings across drawn controls, and screen-reader semantics. The native `<input>`
-  has its own.
+
+**Selecting text.** Text on the canvas is selected as text on a page is: a drag across it (over several texts, in
+reading order), a double click for a word, a triple click for the whole text, Shift to extend, Ctrl/Cmd+A for
+everything, Ctrl/Cmd+C to copy. Under a finger, rest on a word first; a swipe still scrolls. Text inside a row
+that takes clicks selects by a drag and clicks by a click; inside something draggable, it drags. A style with
+`select: false` keeps its text out (an icon, a decoration), and a `button()`'s label is never selected.
+`ui.selectedText()` is the string a Copy button of your own passes on (a finger has no Ctrl+C: the demo draws one
+while `ui.hasSelection`), `ui.selectAll()` and `ui.deselect()` do what they say, and the `selection` option is the
+highlight's colour.
+
+**Keyboard and screen readers.** A canvas has neither, so mount() keeps a mirror of each frame in the page, right
+after the canvas: an invisible `<button>` over every node that can be pressed and a `<span>` over every text
+outside one, in draw order, brought up to date a tenth of a second after the frames. Tab and Shift+Tab walk the
+controls with a ring drawn around the one they are on, Enter and Space press it, and a screen reader reads the
+page and presses what it reads. A `toggle()` is a `role="switch"` with its state, SELECTED is `aria-current`,
+DISABLED is `disabled`, and what a scrim covers is `inert`. What a `scrollSlot()` container has scrolled out of
+sight stays in the mirror: Tab goes on to it and the container scrolls until it shows. Page Up, Page Down, Home
+and End scroll what the wheel would: under the pointer or, with the keyboard on a node and the pointer away, in
+the middle of the canvas (return true from `onKeyDown` to keep a key). What is left to you:
+- **Names.** A control is named by the text inside it. `ui.label(bytes)` right after it names one whose text
+  doesn't (an icon, a slider, a chart bar, a "M" that means Monday). An empty label keeps a node out of the
+  mirror, and the text inside it is read as text: a scrim, a sheet that can be dragged.
+- **Headings.** Text in a style with `heading: 1` … `6` is a heading of that level, which a screen reader lists
+  and jumps between.
+- **Sliders.** `ui.range(value, min, max)` right after a node makes it a `role="slider"` that reads its value. Its
+  arrow keys are yours, as below.
+- **Announcements.** Nothing is read out just for being drawn. `ui.say(bytes)` has a screen reader say it now: a
+  toast, what a press led to.
+- **Focus.** `ui.focusedId` is the node the keyboard is on. Read it to give that node keys of its own in
+  `onKeyDown(e, ui)` (the arrows on a slider, on a row that can be reordered); set it to move the keyboard (into
+  a sheet as it opens, back to its button as it closes). The `focusRing` option is the ring's colour.
+- **Clicks from code.** `ui.click(id)` does what a press and release on the node would.
+- **Motion.** With the system's "reduce motion" setting on, springs and glides arrive at once (`ui.still`).
+
+A pinned element takes its node's place in the mirror, so Tab reaches it in order. Not there yet: the rows of a
+`vlist()` that aren't drawn aren't in the mirror, and a control scrolled out of a container you scroll yourself
+(`ui.scroll(px)`) is skipped by Tab, not scrolled to.
 
 **Animation.** Mount draws only when invalidated, and [springs and glides](#motion) keep the frames coming until
 they rest. For motion of your own (physics, a game), advance it in draw by `ui.dt` and call `ui.animate()` while
@@ -276,7 +311,8 @@ for (let id = todos.first(), next = 0; id >= 0; id = next) {
 
 For rows kept in order by position, the way an array of objects is, use `list()`: rows are 0 … length-1, and
 `push`, `insertAt`, `removeAt`, `sortBy` (stable) and `retain` (an in-place filter) shift the columns, text included.
-`NumList` does the same for a list of numbers. Both return -1 or false when full instead of growing.
+`NumList` does the same for a list of numbers, and `IndexList` is a `NumList` of row indexes that also sorts them
+by a column (`sortByKey`). All return -1 or false when full instead of growing.
 
 ```ts
 const Items = defineTable({ score: i32(), name: text() });
@@ -429,10 +465,11 @@ npm run typecheck   # strict tsc --noEmit across the packages, the demo and the 
 npm run test:alloc  # correctness and V8 zero-allocation checks: every package, then the demo
 npm run demo        # build demo.html: the library and demo/demo.ts in one standalone file
 npm run demo:check  # drive demo.html in headless Chrome: animations, idle, drags, sweeps, frame cost, allocations,
-                    # then the same page as a 390 × 844 phone with touch only
+                    # text selection, the Tab key and the accessibility tree, then the same page as a 390 × 844
+                    # phone with touch only
 npm run metrics     # lines of code and cyclomatic complexity per package (--json, --diff before.json)
 node scripts/heap-profile.ts packages/gpu/scripts/bench-motion.ts   # what allocates, by function (Node inspector)
 ```
 
 `demo:check` needs Chrome (set `CHROME_PATH` if it isn't in `/Applications`); `--shots <dir>` keeps a screenshot of
-each step and `--headed` shows the window.
+each step, `--headed` shows the window, and `--port <n>` gives a second run at the same time a browser of its own.

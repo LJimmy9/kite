@@ -1,6 +1,6 @@
 // Zero-alloc per-frame UTF-8 text formatting into one Arena-backed buffer.
 import { pos, type Arena } from "./arena.ts";
-import { type ByteColumn, type FixedString, encodeUtf8Into, writeU32BigDV, writeU32SmiDV, writeU32TruncBuf } from "./text.ts";
+import { type ByteColumn, type FixedString, encodeUtf8Into, writeU32 } from "./text.ts";
 
 const R = Math.round, INF = "Infinity";
 const POW10 = new Float64Array([1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9]);
@@ -15,7 +15,6 @@ const BIG = new Float64Array(40);
  */
 export class FrameTextWriter {
   declare readonly data: Uint8Array;
-  private declare readonly dv: DataView;
   /** Where the next byte is written. */
   declare pos: number;
   /** Start of the last segment (set by begin()). */
@@ -25,8 +24,7 @@ export class FrameTextWriter {
 
   constructor(arena: Arena, capacity: number) {
     pos(capacity);
-    const b = arena.view(Uint8Array, capacity, 4);
-    this.data = b; this.dv = new DataView(b.buffer, b.byteOffset, capacity);
+    this.data = arena.view(Uint8Array, capacity, 4);
     this.reset();
   }
   /** Discards everything written; call once at the start of each frame. */
@@ -60,13 +58,7 @@ export class FrameTextWriter {
   private fmt(value: number, scale: number, suffix: number, twoDecimals = 1): this { return this.dec(R(this.sgn(value, 0.5 / scale) * scale), suffix, twoDecimals); }
   /** A thousands group: "," then three digits. */
   private w3(group: number): this { return this.byte(44 /* "," */).byte(48 /* "0" */ + ((group / 100) | 0)).p2(group % 100); }
-  u32(val: number): this {
-    const v = val >>> 0, b = this.data, p = this.pos;
-    this.pos = p + 10 > b.length ? writeU32TruncBuf(b, b.length, v, p)
-      : v >= 1e8 ? ((val = (v / 1e8) >>> 0), writeU32BigDV(this.dv, p, val, v - val * 1e8))
-      : writeU32SmiDV(this.dv, p, v);
-    return this;
-  }
+  u32(val: number): this { const v = val >>> 0, hi = v < 1e8 ? 0 : (v / 1e8) | 0; this.pos = writeU32(this.data, this.pos, hi, v - hi * 1e8); return this; }
   i32(val: number): this { const s = val | 0; return this.u32(s < 0 ? (this.byte(45 /* "-" */), -s) : s); }
   /**
    * Any number the way JavaScript prints typical values: whole numbers in full, fractions with up to `maxDecimals`
@@ -106,16 +98,10 @@ export class FrameTextWriter {
   }
   /** 1234567 → "1,234,567". For 0 … 4,294,967,295: like u32(), larger values wrap (use usdCompact for big totals). */
   u32Comma(val: number): this {
-    const v = val >>> 0;
-    if (v < 1e3) return this.u32(v);
-    if (v < 1e6) { const thousands = (v / 1e3) >>> 0; return this.u32(thousands).w3(v - thousands * 1e3); }
-    if (v < 1e9) {
-      const millions = (v / 1e6) >>> 0, rest = v - millions * 1e6, thousands = (rest / 1e3) >>> 0;
-      return this.u32(millions).w3(thousands).w3(rest - thousands * 1e3);
-    }
-    const billions = (v / 1e9) >>> 0, rest1 = v - billions * 1e9, millions = (rest1 / 1e6) >>> 0, rest2 = rest1 - millions * 1e6;
-    const thousands = (rest2 / 1e3) >>> 0;
-    return this.u32(billions).w3(millions).w3(thousands).w3(rest2 - thousands * 1e3);
+    const v = val >>> 0, unit = v < 1e3 ? 1 : v < 1e6 ? 1e3 : v < 1e9 ? 1e6 : 1e9, head = (v / unit) >>> 0;
+    this.u32(head);
+    for (let rest = v - head * unit, u = unit / 1e3; u >= 1; u /= 1e3) { const group = (rest / u) >>> 0; this.w3(group); rest -= group * u; }
+    return this;
   }
   /** Dollars, compact: 6875 → "$6,875", 231000 → "$231.0K", 1250000 → "$1.25M", 1.5e9 → "$1.50B". */
   usdCompact(dollars: number): this {
