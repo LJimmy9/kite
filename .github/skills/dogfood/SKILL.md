@@ -140,5 +140,6 @@ Final message: concise summary of the top friction items and the log path.
   compare the picture with WebGPU's, and lose the context (`WEBGL_lose_context`) to see it rebuilt. A canvas
   keeps the kind of context it first gave out, so a running page changes renderer on a new canvas.
   `npm run demo:check -- --webgl2` runs every check on the fallback.
+  Playwright's Firefox build takes it for real: it has `navigator.gpu` but gives no adapter.
 - A/B cheaply: back up `packages/gpu/src`, hand-revert only the per-frame paths you changed, run 16 trials, restore.
   md-mobile's touch-scroll check fails ~1 run in 6 (30–50 B/iteration) with or without the round-4 changes.

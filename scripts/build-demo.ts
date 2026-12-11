@@ -44,6 +44,7 @@ const html = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0c0e14">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3ClinearGradient id='g' x2='0' y2='1'%3E%3Cstop stop-color='%235b8cff'/%3E%3Cstop offset='1' stop-color='%237c5cff'/%3E%3C/linearGradient%3E%3Cpath d='M16 2 27 13 16 30 5 13z' fill='url(%23g)'/%3E%3C/svg%3E">
 <title>kite demo</title>
 <style>
   html, body { height: 100%; margin: 0; overflow: hidden; overscroll-behavior: none; background: #0c0e14; color: #8a93a8; font: 14px system-ui, sans-serif; }
