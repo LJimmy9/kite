@@ -13,7 +13,9 @@ interface GD {
 }
 interface GN { requestAdapter(): Promise<{ features: ReadonlySet<string>; requestDevice(d?: U): Promise<GD> } | null>; getPreferredCanvasFormat(): string }
 
+/** What draws a Ui's quads on a canvas. mount() makes and drives one; createRenderer() gives you one to drive yourself. */
 export interface Renderer {
+  /** Draws the Ui's last frame() into a view of that size in CSS pixels; frees what it holds on the GPU. */
   render(viewW: number, viewH: number, dpr: number, clearColor?: number): void; destroy(): void;
   /** Settles when the browser takes the GPU device away (a page left in the background on a phone, a GPU crash): make a new renderer then. */
   readonly lost: Promise<unknown>;
@@ -62,6 +64,12 @@ interface MountHooks {
    * one is. Share is there on a touch screen whose browser can share.
    */
   readonly menu?: readonly string[];
+  /**
+   * `false` leaves Ctrl/Cmd+F, Ctrl/Cmd+G and F3 to the browser, whose find bar searches the text of the page around
+   * the canvas, and to you (a search field of your own). Otherwise mount() takes them, wherever on the page the
+   * keyboard is, for a find bar that searches what the canvas shows with `ui.find()`.
+   */
+  readonly find?: boolean;
   /** `"webgl2"` draws with WebGL2 even where the browser has WebGPU (to see or test the fallback). Left out, WebGPU is used wherever there is one. */
   readonly api?: Renderer["api"];
 }
@@ -69,6 +77,7 @@ interface MountHooks {
 export type MountOptions = MountHooks & (UiOptions | { readonly ui: Ui });
 /** A mounted app. Call invalidate() (or `ui.invalidate()`) after changing state outside draw (network data, timers) to redraw once. */
 export interface MountedApp {
+  /** The Ui being drawn; draw it once more; stop for good: the listeners, the mirror and what the GPU holds are let go. */
   readonly ui: Ui; invalidate(): void; destroy(): void;
   /** What is drawing: WebGPU, or WebGL2 where the browser has no WebGPU. */
   readonly api: Renderer["api"];
@@ -189,6 +198,12 @@ export async function createRenderer(canvas: HTMLCanvasElement, ui: Ui, api?: Re
   };
 }
 
+/**
+ * Draws a Ui on `canvas` and gives it the browser's input: the pointer, fingers, the wheel and keys, text selection
+ * with its menu, a find bar on Ctrl/Cmd+F, and the mirror that the Tab key and screen readers use. It draws when
+ * something changed and not otherwise, with WebGPU, or with WebGL2 where the browser has none (it throws where it
+ * has neither), and resolves once the first frame is drawn.
+ */
 export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Promise<MountedApp> {
   const ui = "ui" in opts ? opts.ui : new Ui(opts);
   let ren = await createRenderer(canvas, ui, opts.api);
@@ -240,8 +255,13 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     const f = recs.get(ui.focusedId);
     if (f?.m && document.activeElement !== f.e) f.e.focus({ preventScroll: true });
   };
-  // The cursor says what a press would do: a hand over what can be pressed, an I-beam over text that can be selected.
-  const look = () => { const c = ui.hoveredId ? "pointer" : inn.ot() ? "text" : "default"; if (c !== cur) canvas.style.cursor = cur = c; };
+  // The cursor says what a press would do (ui.cursor): a hand over what can be pressed, an open one over what can be
+  // dragged, an I-beam over text that can be selected, and over a text field pinned to the node under the pointer.
+  const look = () => {
+    let c = ui.cursor;
+    for (let i = 0; i < pins.length; i++) if (pins[i]!.i === ui.hoveredId && pins[i]!.e.matches(":read-write")) c = "text";
+    if (c !== cur) canvas.style.cursor = cur = c;
+  };
   // Moves each pinned element onto its node's box, every frame; the DOM is touched only when the box changed.
   const pin = () => { for (let i = 0; i < pins.length; i++) put(pins[i]!, ui.hitRect(pins[i]!.i, box)); };
   // The selection's menu: Copy and Select all, as buttons of the page, so that the browser takes a press on Copy for
@@ -252,7 +272,7 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   let ms = 0, mx = 0, my = 0;
   ["Copy", "Select all", "Share"].slice(0, "share" in navigator && matchMedia("(pointer: coarse)").matches ? 3 : 2).forEach((name, i) => {
     const b = menu.appendChild(document.createElement("button"));
-    b.textContent = opts.menu?.[i] ?? name; b.style.cssText = "border:0;background:none;color:inherit;font:inherit;padding:12px 16px" + (i ? ";border-left:1px solid #fff3" : "");
+    b.textContent = opts.menu?.[i] ?? name; b.style.cssText = "border:0;background:none;color:inherit;font:inherit;cursor:pointer;padding:12px 16px" + (i ? ";border-left:1px solid #fff3" : "");
     // A page without navigator.clipboard (plain http, some in-app browsers) copies the old way, through the copy event below.
     b.onclick = () => {
       if (i === 1) return ui.selectAll();
@@ -260,6 +280,20 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
       ms = 2; inv();
     };
   });
+  // The find bar. A browser's own searches the page, and of a canvas the page holds no text to show a place in or to
+  // scroll to, so unless the `find` option is false Ctrl/Cmd+F opens this one instead, every time (once more, it
+  // selects what was typed into it): each place is found by ui.find(), which selects it. Enter goes to the next
+  // and Shift+Enter back, as do the keys a browser has for that, Ctrl/Cmd+G and F3, which would bring its own bar
+  // up; Escape shuts it. While it is open the selection is its place, and brings no menu up.
+  const bar = root.appendChild(document.createElement("div")), ask = bar.appendChild(document.createElement("input")), told = bar.appendChild(document.createElement("span"));
+  const seek = (step: number) => { const n = ui.find(ask.value, step); told.textContent = ask.value ? n ? inn.B[31] + " of " + n : "Not found" : ""; };
+  const shut = () => { ask.blur(); bar.hidden = true; };
+  ["Previous", "Next", "Close"].forEach((name, i) => {
+    const b = bar.appendChild(document.createElement("button"));
+    b.textContent = "‹›×"[i]!; b.ariaLabel = name; b.style.cssText = "border:0;background:none;color:inherit;font:inherit;cursor:pointer;padding:4px 10px"; b.onclick = () => i > 1 ? shut() : seek(i * 2 - 1);
+  });
+  ask.ariaLabel = ask.placeholder = "Find"; ask.oninput = () => seek(0); told.role = "status";
+  ask.onkeydown = e => { if (e.key === "Enter") seek(e.shiftKey ? -1 : 1); else if (e.key === "Escape") shut(); };
   // A finger that drags an end of the selection, or rests on a word, covers it: a lens above shows what is under
   // it half as large again, from the canvas's own pixels right after the frame. The end is the one nearer the finger.
   const lens = root.appendChild(document.createElement("canvas")), lc = lens.getContext("2d")!;
@@ -274,7 +308,7 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     lens.style.left = Math.max(4, Math.min(vw - w - 4, ex - w / 2)) + "px"; lens.style.top = Math.max(4, Math.min(ey, B[10]!) - h - 36) + "px";
   };
   const tip = () => {
-    const B = inn.B, a = B[24]!, z = B[27]!, on = ms < 2 && ui.hasSelection && (ms > 0 || (inn.th > 0 && tid < 0 && a >= 0 && z >= 0));
+    const B = inn.B, a = B[24]!, z = B[27]!, on = ms < 2 && ui.hasSelection && (ms > 0 || (bar.hidden && inn.th > 0 && tid < 0 && a >= 0 && z >= 0));
     if (menu.hidden === on) menu.style.display = (menu.hidden = !on) ? "none" : "";
     if (!on || !(ms || a || z)) return;
     const w = menu.offsetWidth, h = menu.offsetHeight, x = ms ? mx : ((a ? B[22]! : B[25]!) + (z ? B[25]! : B[22]!) - w) / 2;
@@ -285,7 +319,7 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     dpr = devicePixelRatio || 1;
     const r = canvas.getBoundingClientRect(), f = (k: "width" | "height") => { const p = Math.round(r[k] * dpr) || 1; if (canvas[k] !== p) canvas[k] = p; return p / dpr; };
     vw = f("width"); vh = f("height");
-    root.style.cssText = `position:absolute;left:${canvas.offsetLeft}px;top:${canvas.offsetTop}px`;
+    root.style.cssText = `position:absolute;left:${canvas.offsetLeft}px;top:${canvas.offsetTop}px;width:${vw}px`;
   };
   const renderNow = () => {
     // Also runs outside requestAnimationFrame (a click draws at once): the frame that was asked for is then
@@ -406,8 +440,10 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   on<KeyboardEvent>("keydown", e => {
     const k = e.key, B = inn.B, over = B[9]! >= 0, dy = (k === "PageDown" ? .9 : k === "PageUp" ? -.9 : k === "End" ? 1e5 : k === "Home" ? -1e5 : 0) * vh;
     if (ms === 1) { ms = 0; inv(); }
+    const cmd = e.ctrlKey || e.metaKey, again = k === "F3" || (cmd && (k === "g" || k === "G"));
+    if (opts.find !== false && (again || (cmd && k === "f"))) { bar.hidden = false; ask.focus(); if (again) seek(e.shiftKey ? -1 : 1); else ask.select(); e.preventDefault(); }
     if (typing()) return;
-    if ((e.ctrlKey || e.metaKey) && k === "a") { ui.selectAll(); e.preventDefault(); }
+    if (cmd && k === "a") { ui.selectAll(); e.preventDefault(); }
     if (onKeyDown?.(e, ui)) inv();
     else if (dy && (over || ui.focusedId) && (ui.wheel(over ? B[9]! : vw / 2, over ? B[10]! : vh / 2, dy) || onWheel?.(0, dy, ui.hoveredId))) { e.preventDefault(); inv(); }
   }, self, true);
@@ -422,7 +458,9 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   on<Event>("visibilitychange", () => { if (!document.hidden) inv(); }, document);
   const ro = new ResizeObserver(() => { sync(); inv(); });
   menu.style.cssText = "position:absolute;left:4px;top:4px;white-space:nowrap;background:#26272b;color:#fff;font:15px system-ui;border-radius:10px;box-shadow:0 4px 16px #0006;overflow:hidden;user-select:none;-webkit-user-select:none;touch-action:manipulation;display:none";
-  menu.hidden = lens.hidden = true; menu.onmousedown = e => e.preventDefault(); lens.ariaHidden = "true";
+  bar.style.cssText = "position:absolute;right:8px;top:8px;padding:4px 4px 4px 8px;white-space:nowrap;background:#26272b;color:#fff;font:14px system-ui;border-radius:10px;box-shadow:0 4px 16px #0006";
+  ask.style.cssText = "width:150px;margin-right:8px;padding:5px 8px;border:1px solid #fff3;border-radius:6px;background:#0003;color:inherit;font:inherit;outline:0"; told.style.cssText = "opacity:.7;font-variant-numeric:tabular-nums";
+  menu.hidden = bar.hidden = lens.hidden = true; menu.onmousedown = e => e.preventDefault(); lens.ariaHidden = "true";
   lens.style.cssText = "position:absolute;left:0;top:0;width:132px;height:44px;border-radius:22px;border:1px solid #fff4;box-shadow:0 4px 16px #0006;pointer-events:none;display:none";
   live.ariaLive = "polite"; live.style.cssText = unseen; canvas.after(root); ro.observe(canvas); sync(); inn.z(dpr); renderNow();
   return {

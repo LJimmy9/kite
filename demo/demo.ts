@@ -1,20 +1,22 @@
-// kite demo: five small UIs on one canvas, drawn with one draw call (by WebGPU, or by WebGL2: the fourth switch
-// changes between them). Nothing here keeps animation state: draw() describes where things are now, and spring()
-// and glide() carry them there.
-import { Arena, defineTable, f32, f64, fmt, labels, text, u16, u8 } from "@kite/mem";
-import { BETWEEN, CENTER, END, GROW, SELECTED, STRETCH, breakLines, mount, style, styles, type MountedApp, Ui } from "@kite/gpu";
+// kite demo: the API reference, a table of 100,000 rows and five small UIs on one canvas, drawn with one draw call
+// (by WebGPU, or by WebGL2: the fourth switch changes between them). Nothing here keeps animation state: draw()
+// describes where things are now, and spring() and glide() carry them there.
+import { Arena, IndexList, defineTable, f32, f64, fmt, labels, staticBytes, text, u16, u32, u8 } from "@kite/mem";
+import { BETWEEN, CENTER, END, GROW, SELECTED, START, STRETCH, breakLines, mount, style, styles, type MountedApp, Ui } from "@kite/gpu";
 
 // Colours are top-level constants, not fields of an object: half of them are too large for V8's small integers,
 // and a field holding such a number hands out a fresh copy on every read until the function is fully compiled.
 const BG = 0x0c0e14ff, CARD = 0x161a24ff, INSET = 0x0f121aff, LINE = 0x2a3142ff, LIFT = 0x364057ff, DIM = 0x8a93a8ff;
-const BLUE = 0x5b8cffff, VIOLET = 0x7c5cffff, PINK = 0xf472b6ff, GREEN = 0x34d399ff, WHITE = 0xffffffff;
+const BLUE = 0x5b8cffff, VIOLET = 0x7c5cffff, PINK = 0xf472b6ff, GREEN = 0x34d399ff, WHITE = 0xffffffff, INK = 0xc5cbd8ff, SKY = 0x82a8ffff;
 const sans = "system-ui, sans-serif";
 export const FONTS = [
   { family: sans, size: 14 }, { family: sans, size: 12 }, { family: sans, size: 24, weight: 700 },
   { family: sans, size: 15, weight: 600 }, { family: sans, size: 36, weight: 700 }, { family: sans, size: 16 },
+  { family: "ui-monospace, Menlo, Consolas, monospace", size: 13 },
 ];
 // Sizes suit a finger as well as a mouse: nothing to press is under 40 px tall.
-const SEG_W = 64, ROW_H = 50, SHEET_W = 440, MAX_SEATS = 20;
+const SEG_W = 64, ROW_H = 50, SHEET_W = 440, MAX_SEATS = 20, ORDERS = 100_000, ORDER_H = 44;
+const order = { w: GROW, h: ORDER_H, align: CENTER, radius: 8, hoverBg: 0x1e2433ff, selectedBg: 0x25304aff } as const;
 const song = { w: GROW, h: ROW_H - 4, padX: 8, gap: 12, align: CENTER, radius: 12 } as const;
 const card = { w: GROW, pad: 20, gap: 12, align: STRETCH, bg: CARD, radius: 18, border: LINE, borderWidth: 1, shadow: 28 } as const;
 const toasts = { w: GROW, h: GROW, pad: 20, gap: 8, justify: END } as const;
@@ -28,7 +30,7 @@ const S = styles({
   cardSlim: { ...card, pad: 16 },                        // on a phone: seven checkboxes stay 40 px wide on a 360 px screen
   between: { w: GROW, gap: 12, align: CENTER, justify: BETWEEN },
   line: { gap: 10, align: CENTER }, stack: { w: GROW, gap: 2 }, list: { w: GROW, gap: 4, align: STRETCH }, rows: { w: GROW, gap: 12 }, fill: { w: GROW, h: GROW }, center: { w: GROW, justify: CENTER },
-  h1: { font: 2, heading: 1 }, h2: { font: 3, heading: 2 }, small: { font: 1, color: DIM }, big: { font: 4 }, body: { color: DIM },
+  h1: { font: 2, heading: 1 }, h2: { font: 3, heading: 2 }, small: { font: 1, color: DIM }, hot: { font: 1 }, big: { font: 4 }, body: { color: DIM },
   setting: { w: GROW, h: 44, gap: 12, align: CENTER, justify: BETWEEN },
   track: { w: 48, h: 28, padX: 3, radius: 14, align: CENTER }, flip: { h: 44, align: CENTER, radius: 22 }, check: { w: 32, h: 40, align: CENTER, justify: CENTER, radius: 8 },   // what is pressed is larger than what shows, for a finger
   thumb: { radius: 11, bg: WHITE, shadow: 6 },
@@ -55,6 +57,12 @@ const S = styles({
   grip: { radius: 2, bg: 0x4a546dff },
   toasts: { ...toasts, align: END }, toastsNarrow: { ...toasts, align: CENTER },
   toast: { h: 40, padX: 14, gap: 10, align: CENTER, radius: 12, bg: 0x232a3bff, border: LIFT, borderWidth: 1, shadow: 20 },
+  none: {}, view: { w: GROW, h: GROW, gap: 12, align: CENTER },   // a tab's own page, under the header
+  thead: { w: GROW, align: CENTER }, tbody: { w: GROW, h: GROW, align: STRETCH, clip: true },
+  order, orderOdd: { ...order, bg: 0x1a1f2bff }, status: { w: 112, padX: 10, gap: 6, align: CENTER },
+  doc: { w: GROW, h: GROW, padY: 4, gap: 10, align: CENTER, clip: true }, block: { justify: END },
+  code: { padX: 14, padY: 12, bg: INSET, radius: 10, border: LINE, borderWidth: 1 }, link: { radius: 4, hoverBg: 0x5b8cff33 },
+  clear: { w: 28, h: 28, radius: 14, align: CENTER, justify: CENTER, hoverBg: LIFT },
 });
 /** A finger rather than a mouse: the wording changes and copying takes a button; every gesture works with both. */
 const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
@@ -67,21 +75,25 @@ const L = labels({
   queue: "Up next", queueHint: "drag() + glide() + raise()", moved: "Queue reordered",
   sales: "Sales", salesHint: "spring() per bar", months: "JanFebMarAprMayJunJulAugSepOctNovDec", allYear: "Whole year", y0: "2023", y1: "2024", y2: "2025",
   confetti: "Confetti", confettiHint: "sprite() + alpha()", click: coarse ? "Tap anywhere" : "Click anywhere", bits: " particles",
-  sheetTitle: "One draw call", none: "",
+  sheetTitle: "One draw call", none: "", widgets: "Widgets", table: "Table", api: "API",
+  orders: "Orders", ordersHint: "100,000 rows: sortByKey() + scrollSlot()", no: "Order", who: "Customer", city: "City", items: "Items", total: "Total", status: "Status", up: "▴",
+  x: "×", clear: "Clear the search", of: " of ", entries: " entries", nothing: "Nothing in the API says that.", ascii: " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
   sheetText: "Every box, shadow, gradient and glyph on this page is one instanced quad. Idle, it draws nothing; moving, a frame allocates nothing, so there is no garbage to collect.",
 });
 // Ids name what can be pressed; keys name what moves, from frame to frame.
 export const ID = {
   toggle: 1, notify: 10, about: 11, done: 12, stage: 20, scrim: 21, sheet: 22, day: 30,
-  name: 40, plan: 41, seats: 42, bill: 43, terms: 45, submit: 46, away: 47, option: 50, song: 100, grip: 110, bar: 200, seg: 300,
+  name: 40, plan: 41, seats: 42, bill: 43, terms: 45, submit: 46, away: 47, option: 50, tab: 60, find: 70, clear: 71, head: 80, song: 100, grip: 110, bar: 200, seg: 300,
+  row: 400, link: 1000,                                  // a row of the table by where it is in the window, a link by where it is in the text
 };
-const K = { card: 0, track: 10, thumb: 20, squash: 26, accent: 30, total: 31, pill: 32, sheet: 33, scrim: 34, bar: 40, song: 60, toast: 100, day: 170, pop: 180, menu: 190, seats: 191, bill: 192, terms: 194, price: 195, shake: 196 };
+const K = { card: 0, track: 10, thumb: 20, squash: 26, accent: 30, total: 31, pill: 32, sheet: 33, scrim: 34, bar: 40, song: 60, toast: 100, day: 170, pop: 180, menu: 190, seats: 191, bill: 192, terms: 194, price: 195, shake: 196, tabs: 197, view: 198 };
 
 // ── State: rows in typed arrays, carved out of one buffer ────────────────────────────────────────────────────────
-const arena = new Arena(16);
+const arena = new Arena(480);
 const songs = defineTable({ id: u8(), secs: u16(), title: text(), artist: text() }).list(arena, 8);
 const bits = defineTable({ x: f32(), y: f32(), vx: f32(), vy: f32(), life: f32(), kind: u8() }).pool(arena, 1500);
 const notes = defineTable({ born: f64(), key: u8(), on: u8(), label: text() }).list(arena, 16);
+const orders = defineTable({ no: u32(), who: u16(), city: u8(), items: u8(), cents: u32(), state: u8() }).alloc(arena, ORDERS), sorted = new IndexList(arena, ORDERS);
 arena.seal();
 const SONGS = [["Midnight City", "M83", 243], ["Nightcall", "Kavinsky", 258], ["Genesis", "Justice", 234], ["Innerbloom", "RÜFÜS DU SOL", 578], ["Opus", "Eric Prydz", 543]] as const;
 for (const [title, artist, secs] of SONGS) { const r = songs.push(); songs.id[r] = r; songs.secs[r] = secs; songs.title.set(r, title); songs.artist.set(r, artist); }
@@ -91,13 +103,16 @@ const DOT = [DIM, GREEN].map((bg) => style({ radius: 4, bg }));
 const SALES = [[38, 52, 44, 70, 61, 85, 96, 88, 73, 64, 90, 118], [55, 48, 67, 81, 76, 104, 92, 110, 97, 84, 112, 126], [72, 86, 64, 98, 120, 93, 131, 115, 140, 108, 127, 150]].map((y) => new Uint8Array(y));
 const YEARS = [L.y0, L.y1, L.y2], sw = new Uint8Array([0, 1, 0, 0]), days = new Uint8Array([1, 1, 1, 1, 1, 0, 0]);
 const scroll = new Uint32Array(1), stage = new Float32Array(4), box = new Float32Array(4), lines = new Uint32Array(8);
-const PLANS = [L.free, L.pro, L.team], PRICE = [0, 10, 25], typed = new Uint8Array(96);
+const PLANS = [L.free, L.pro, L.team], PRICE = [0, 10, 25], TABS = [L.api, L.table, L.widgets], typed = new Uint8Array(96);
 let year = 2, pinned = -1, sheetOpen = false, grabbed = -1, top = -1, frameUs = 0, quadCount = 0, seed = 7, noteCount = 0;
-let plan = 1, seats = 4, yearly = false, agreed = false, menuOpen = false, focused = false, covered = true, typedLength = 0, shakeUntil = 0.5;
+let plan = 1, seats = 4, yearly = false, agreed = false, menuOpen = false, covered = true, typedLength = 0, shakeUntil = 0.5;
+let tab = 0, focus = 0;                                  // the tab that is open (the API, the table, the widgets), and the id of the field being typed into (0: neither)
 /** What is set now, for the console and for the checks. */
 export const peek = () => ({
   switches: [...sw.subarray(0, 3)], webgl2: sw[3]! > 0, days: [...days], year, pinned, sheetOpen, queue: [...songs.id.subarray(0, songs.length)], scroll: scroll[0], particles: bits.count[0],
-  form: { name: new TextDecoder().decode(typed.subarray(0, typedLength)), plan, seats, yearly, agreed, menuOpen, focused },
+  form: { name: new TextDecoder().decode(typed.subarray(0, typedLength)), plan, seats, yearly, agreed, menuOpen, focused: focus === ID.name },
+  tab, table: { by, rising, chosen, scroll: tableAt[0]!, first: sorted.items[0]!, cents: orders.cents[sorted.items[0]!]! },
+  api: { query: new TextDecoder().decode(query.subarray(0, queryLength)), found, entries, blocks: drawn, lines: lineCount, scroll: docAt[0]!, followed, searching: focus === ID.find },
 });
 /** The name field's text changed (the native input says so; so does a test). */
 export function rename(value: string): void { typedLength = new TextEncoder().encodeInto(value, typed).written; }
@@ -171,7 +186,7 @@ function form(ui: Ui, shown: boolean): void {
   covered = !shown || sheetOpen || menuOpen;
   ui.col(S.list);
   field(ui, L.name);
-  if (ui.row(S.input, ID.name, focused && SELECTED)) focused = true;
+  if (ui.row(S.input, ID.name, focus === ID.name && SELECTED)) focus = ID.name;
   ui.shift(typedLength ? 0 : shake, 0);
   if (covered) ui.text(typed, S.typed, 0, typedLength);
   ui.end();
@@ -266,6 +281,21 @@ function queue(ui: Ui): void {
   ui.end();
 }
 
+/**
+ * Opens a segmented control: three choices `segW` wide, and a pill that glides to the one that is chosen. Returns
+ * the choice, which a click changes. Close it with ui.end().
+ */
+function segments(ui: Ui, names: readonly Uint8Array[], id: number, key: number, on: number, segW: number): number {
+  ui.row(S.segs); ui.size(3 * segW + 6, -1);
+  ui.row(S.pill); ui.size(segW, -1); ui.place(3 + on * segW, 3); ui.glide(key, 320, 0.3); ui.end();
+  for (let n = 0; n < 3; n++) {
+    if (ui.row(S.seg, id + n, n === on && SELECTED)) on = n;
+    ui.text(names[n]!, n === on ? S.h2 : S.small);
+    ui.end();
+  }
+  return on;
+}
+
 // ── Sales: every bar is a spring toward its value; the total counts up to the year, or to the month under the
 // pointer, or to the one a click or tap pinned ───────────────────────────────────────────────────────────────────
 function sales(ui: Ui, wide: boolean, inner: number): void {
@@ -278,14 +308,7 @@ function sales(ui: Ui, wide: boolean, inner: number): void {
   ui.text(fmt.begin().byte(36).u32Comma(ui.spring(K.total, (hot < 0 ? total : data[hot]!) * 137, 450)).end(), S.big);
   if (hot < 0) ui.text(L.allYear, S.small); else ui.text(L.months, S.small, hot * 3, 3);
   ui.end();
-  ui.row(S.segs); ui.size(3 * segW + 6, -1);
-  ui.row(S.pill); ui.size(segW, -1); ui.place(3 + year * segW, 3); ui.glide(K.pill, 320, 0.3); ui.end();
-  for (let y = 0; y < 3; y++) {
-    if (ui.row(S.seg, ID.seg + y, y === year && SELECTED)) year = y;
-    ui.text(YEARS[y]!, y === year ? S.h2 : S.small);
-    ui.end();
-  }
-  ui.end();
+  year = segments(ui, YEARS, ID.seg, K.pill, year, segW); ui.end();
   ui.end();
   ui.bar(0, 0, S.fill);
   ui.row(S.bars);
@@ -330,6 +353,195 @@ function confetti(ui: Ui): void {
   ui.end();
 }
 
+// ── Table: 100,000 orders in typed-array columns. What is drawn is `sorted`, a list of row numbers that a click on
+// a heading sorts by that column; only the rows in the window are drawn, between two boxes as tall as the rest ───
+const FIRST = "Ada Alan Amara Bao Carmen Chidi Dana Diego Elena Emeka Farah Finn Grace Hana Hugo Ines Ivan Jamal Jun Kai Leila Liam Mei Mina Noor Omar Priya Quinn Rosa Sven Tariq Yuki".split(" ").map(staticBytes);
+const LAST = "Abe Alvarez Banerjee Brooks Chen Costa Diaz Dubois Eze Fischer Garcia Haddad Ito Jensen Kaya Kim Kowalski Lopez Mbeki Moreau Nair Novak Okafor Park Rossi Sato Silva Singh Tanaka Vega Weber Zhou".split(" ").map(staticBytes);
+const CITY = "Accra Berlin Cairo Delhi Hanoi Lagos Lima Lisbon Madrid Mumbai Nairobi Osaka Oslo Paris Seoul Toronto".split(" ").map(staticBytes);
+const STATUS = "Paid Pending Refunded Shipped".split(" ").map(staticBytes), STATE = [GREEN, 0xfbbf24ff, PINK, BLUE].map((bg) => style({ radius: 4, bg }));
+// A column: its heading, the numbers it sorts by (names and cities are numbered in the order of the alphabet), its
+// width, and the narrowest window that shows it: a phone has room for three.
+const COLS = [L.no, L.who, L.city, L.items, L.total, L.status], KEYS = [orders.no, orders.who, orders.city, orders.items, orders.cents, orders.state];
+const COL_W = [88, GROW, 150, 72, 110, 112], COL_MIN = [700, 0, 700, 1040, 0, 0], tableAt = new Uint32Array(1);
+const TH = COL_W.map((w, c) => style({ w, h: 40, padX: 10, gap: 4, align: CENTER, justify: c === 3 || c === 4 ? END : START, radius: 8, hoverBg: LIFT, activeBg: 0x424e6bff }));
+const TD = COL_W.map((w, c) => style({ w, padX: 10, align: c === 3 || c === 4 ? END : START, ...(c ? {} : { font: 1, color: DIM }) }));
+for (let r = 0; r < ORDERS; r++) {
+  orders.no[r] = 10_000 + r; orders.who[r] = (random(32) << 5) | random(32); orders.city[r] = random(16); orders.items[r] = 1 + random(9);
+  orders.cents[r] = 499 + random(240_000); orders.state[r] = random(10) < 6 ? 3 : random(10) < 6 ? 0 : 1 + random(2); sorted.push(r);
+}
+let by = 0, rising = true, chosen = -1;                  // the column sorted by, which way, and the row that was clicked
+function drawOrder(slot: number, i: number, ui: Ui): void {
+  const r = sorted.items[i]!, who = orders.who[r]!, cents = orders.cents[r]!, state = orders.state[r]!;
+  if (ui.row(i & 1 ? S.orderOdd : S.order, ID.row + slot, r === chosen && SELECTED)) chosen = r;
+  if (ui.width >= 700) ui.text(fmt.begin().byte(35).u32(orders.no[r]!).end(), TD[0]!);
+  ui.text(fmt.begin().bytes(FIRST[who >> 5]!).byte(32).bytes(LAST[who & 31]!).end(), TD[1]!);
+  if (ui.width >= 700) ui.text(CITY[orders.city[r]!]!, TD[2]!);
+  if (ui.width >= 1040) ui.text(fmt.begin().u32(orders.items[r]!).end(), TD[3]!);
+  ui.text(fmt.begin().byte(36).u32Comma((cents / 100) | 0).byte(46).byte(48 + (((cents % 100) / 10) | 0)).byte(48 + (cents % 10)).end(), TD[4]!);
+  ui.row(S.status); ui.bar(8, 8, STATE[state]!); ui.text(STATUS[state]!, S.small); ui.end();
+  ui.end();
+}
+function table(ui: Ui): void {
+  openCard(ui, true, 5, L.orders, L.ordersHint);
+  ui.col(S.fill);
+  ui.row(S.thead);
+  for (let c = 0; c < 6; c++) {
+    if (ui.width < COL_MIN[c]!) continue;
+    if (ui.row(TH[c]!, ID.head + c)) { rising = by !== c || !rising; by = c; sorted.sortByKey(KEYS[c]!, rising); tableAt[0] = 0; }
+    ui.text(COLS[c]!, c === by ? S.hot : S.small); if (c === by) ui.text(rising ? L.up : L.caret, S.caret);
+    ui.end();
+  }
+  ui.end();
+  // The list scrolls by the pixel, as a page does under a finger: its offset says which row is first in the window.
+  ui.col(S.tbody); ui.scrollSlot(tableAt);
+  const first = Math.min(ORDERS, (tableAt[0]! / ORDER_H) | 0), count = Math.min(ORDERS - first, (((ui.height | 0) / ORDER_H) | 0) + 1);
+  ui.bar(0, first * ORDER_H, S.none); ui.vlist(ORDERS, first, count, drawOrder); ui.bar(0, (ORDERS - first - count) * ORDER_H, S.none);
+  ui.end();
+  ui.end();
+  ui.end();
+}
+
+// ── API: API.md, as the page holds it, drawn. load() reads it once into blocks (a heading, a paragraph, a fence of
+// code) and gives every byte a tone: 0 for markdown's own marks, which are not drawn. layout() wraps the blocks the
+// search shows into lines, and each line into pieces of one tone, when the width or the search changes. A frame
+// draws them all, and the Ui leaves out what is outside the window: so the text is selected, copied and read out
+// as one text, however far it scrolls ────────────────────────────────────────────────────────────────────────────
+const PARA = 5, CODE = 6, HANG = 16;                     // kinds of block (1 … 4: headings), and how far the rest of a long line of code is set in
+const LINE_H = [0, 44, 30, 22, 22, 22, 20], SPACE = [0, 0, 26, 18, 6, 0, 24], HEAD_FONT = [0, 4, 2, 3, 3];   // by kind: a line's height, and what a block has above and below its lines
+const HEAD = [{}, { font: 4, heading: 1 }, { font: 2, heading: 2 }, { font: 3, heading: 3 }, { font: 3, heading: 4, color: SKY }].map((s) => style(s));
+const ROW = LINE_H.map((h) => style({ h, align: CENTER }));
+// Tones: 1 text, 2 `code` in it, 3 a link; in a fence 4 code, 5 a comment, 6 a string, 7 a keyword, 8 a type, 9 a number, 10 a name that is called.
+const TONE = [{}, { color: INK }, { font: 6, color: 0xe6c08aff }, { color: SKY }, { font: 6, color: INK }, { font: 6, color: DIM }, { font: 6, color: 0x9ad6a0ff }, { font: 6, color: 0xb9a3ffff }, { font: 6, color: 0x6fd3c7ff }, { font: 6, color: 0xf2b872ff }, { font: 6, color: SKY }].map((s) => style(s));
+const TOKEN = /(\/\/.*)|("[^"\n]*"|'[^'\n]*'|`[^`\n]*`)|\b(?:(const|function|type|new|readonly|typeof|keyof|extends|in|this|(?:get|set)(?= \w))|(number|string|boolean|void|undefined|null|unknown|never|[A-Z]\w*)|(\d[\w.]*)|(\w+)(?=\())\b/g;
+const INLINE = /`([^`]+)`|\[([^\]]+)\]\([^)]+\)/g, query = new Uint8Array(64), docAt = new Uint32Array(1), advance = new Float32Array(FONTS.length << 7);
+// The text and the same in lower case; each byte's tone; each block's kind, whether the search shows it, and where
+// its text starts and ends; and of what is laid out: each block's number, height and first line, each line's first
+// piece (and in the top bit, whether it is the rest of a longer line), each piece's start and length.
+let md = new Uint8Array(0), low = md, tone = md, kinds = md, shown = md, starts = new Uint32Array(2), ends = starts, which = starts, tall = starts, firsts = starts, breaks = starts, runs = starts;
+let blocks = 0, drawn = 0, lineCount = 0, pieces = 0, laid = 0, queryLength = 0, found = 0, entries = 0, followed = "";
+
+/** Takes the markdown in. */
+export function load(text: string): void {
+  md = new TextEncoder().encode(text); low = md.map((c) => (c > 64 && c < 91 ? c | 32 : c)); tone = new Uint8Array(md.length);
+  const s = new TextDecoder("latin1").decode(md), n = s.split("\n").length;   // a character for every byte: where a pattern matches is where the bytes are
+  kinds = new Uint8Array(n); shown = new Uint8Array(n); starts = new Uint32Array(n); ends = new Uint32Array(n); which = new Uint32Array(n);
+  tall = new Uint32Array(n); firsts = new Uint32Array(n + 1); breaks = new Uint32Array(md.length >> 2); runs = new Uint32Array(md.length);
+  const add = (kind: number, from: number, to: number): void => { kinds[blocks] = kind; starts[blocks] = from; ends[blocks++] = to; };
+  let fence = -1;
+  blocks = 0;
+  for (const { 0: line, index: a } of s.matchAll(/^.*$/gm)) {
+    const b = a + line.length, level = /^#{1,4} /.exec(line)?.[0].length ?? 0;
+    if (line.startsWith("```")) { if (fence >= 0) add(CODE, fence, Math.max(fence, a - 1)); fence = fence < 0 ? b + 1 : -1; }
+    else if (fence >= 0) { tone.fill(4, a, b); for (const m of line.matchAll(TOKEN)) tone.fill(4 + m.findIndex((group, i) => i > 0 && group !== undefined), a + m.index, a + m.index + m[0].length); }
+    else if (level) { add(level - 1, a + level, b); tone.fill(1, a + level, b); }
+    else if (line) {
+      add(PARA, a, b); tone.fill(1, a, b);
+      // `code` loses its quotes, and [a link](to/somewhere) all but its words.
+      for (const m of line.matchAll(INLINE)) { const i = a + m.index, j = i + m[0].length; tone.fill(0, i, j); tone.fill(m[1] ? 2 : 3, i + 1, m[1] ? j - 1 : i + 1 + m[2]!.length); }
+    }
+  }
+  search("");
+}
+/** Whether the bytes from `a` to `b` say what is searched for, in either case. */
+function says(a: number, b: number): boolean {
+  for (let i = a, j = 0; i + queryLength <= b; i++) { for (j = 0; j < queryLength && low[i + j] === query[j]; j++); if (j === queryLength) return true; }
+  return false;
+}
+/**
+ * Searches: shows the sections (a heading and what is under it, up to the next heading) that say `value`, each
+ * with the headings it is under. A heading that says it shows everything under it.
+ */
+export function search(value: string): void {
+  queryLength = new TextEncoder().encodeInto(value.trim(), query).written;
+  for (let i = 0; i < queryLength; i++) if (query[i]! > 64 && query[i]! < 91) query[i] = query[i]! | 32;
+  const over = [0, 0, 0, 0, 0], named = [false, false, false, false, false];   // by level: the heading the section is under, and whether it or one over it says the words
+  found = entries = laid = docAt[0] = 0;
+  for (let b = 0, next = 0; b < blocks; b = next) {
+    const level = kinds[b]!;
+    for (next = b + 1; next < blocks && kinds[next]! >= PARA; next++);
+    let on = !queryLength || (named[level] = level > 1 && (named[level - 1]! || says(starts[b]!, ends[b]!)));
+    for (let x = b; !on && x < next; x++) on = says(starts[x]!, ends[x]!);
+    if (level > 2) { entries++; found += +on; }
+    shown.fill(+on, over[level] = b, next);
+    for (let up = 1; on && up < level; up++) shown[over[up]!] = 1;
+  }
+}
+/** Ends a line at byte `b`: its pieces are the runs of one tone from `a`. */
+function endLine(a: number, b: number, rest: boolean): void {
+  if (lineCount >= breaks.length - 1) return;
+  breaks[lineCount++] = pieces | (rest ? 1 << 31 : 0);
+  for (let i = a, j = a; i < b; i = j) {
+    for (j = i + 1; j < b && tone[j] === tone[i]; j++);
+    if (tone[i] && pieces < runs.length >> 1) { runs[2 * pieces] = i; runs[2 * pieces++ + 1] = j - i; }
+  }
+}
+/**
+ * Wraps the blocks that are shown to lines `w` wide. A line ends after a space where it has one, else where it is
+ * full, and a fence's lines end where they end. Each font's letters are measured once, not each word.
+ */
+function layout(ui: Ui, w: number): void {
+  for (let f = 0; f < FONTS.length; f++) for (let c = 32; c < 127; c++) advance[(f << 7) | c] = ui.measure(f, L.ascii, c - 32, 1);
+  drawn = lineCount = pieces = 0;
+  for (let b = 0; b < blocks; b++) {
+    if (!shown[b]) continue;
+    const kind = kinds[b]!, end = ends[b]!, full = kind === CODE ? w - 30 : w;
+    let x = 0, from = starts[b]!, gap = from, past = 0, room = full;   // `gap`: after the line's last space; `past`: how wide the line is up to there
+    which[drawn] = b; firsts[drawn] = lineCount;
+    for (let i = from; i < end; i++) {
+      const c = md[i]!, t = tone[i]!;
+      if (c === 10) { endLine(from, i, room < full); from = gap = i + 1; x = 0; room = full; continue; }
+      if (!t || (c & 0xc0) === 0x80) continue;
+      const f = kind < PARA ? HEAD_FONT[kind]! : t === 1 || t === 3 ? 0 : 6, cw = c < 128 ? advance[(f << 7) | c]! : ui.measure(f, md, i, c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4);
+      if (x + cw > room && c !== 32 && i > from) {
+        const cut = gap > from ? gap : i;
+        endLine(from, cut, room < full); x -= gap > from ? past : x; from = gap = cut;
+        if (kind === CODE) room = full - HANG;
+      }
+      x += cw;
+      if (c === 32) { gap = i + 1; past = x; }
+    }
+    endLine(from, end, room < full);
+    tall[drawn] = (lineCount - firsts[drawn++]!) * LINE_H[kind]! + SPACE[kind]!;
+  }
+  firsts[drawn] = lineCount; breaks[lineCount] = pieces;
+}
+function drawBlock(ui: Ui, v: number, w: number): void {
+  const kind = kinds[which[v]!]!;
+  ui.col(kind === CODE ? S.code : S.block); ui.size(w, tall[v]!);
+  for (let l = firsts[v]!; l < firsts[v + 1]!; l++) {
+    ui.row(ROW[kind]!);
+    if (breaks[l]! >>> 31) ui.bar(HANG, 0, S.none);
+    for (let p = breaks[l]! & 0xffffff, end = breaks[l + 1]! & 0xffffff; p < end; p++) {
+      const at = runs[2 * p]!, t = tone[at]!, to = t === 3 ? md.indexOf(93, at) : 0;   // a link is known by where its "]" is, however many lines it is on
+      if (!to) { ui.text(md, kind < PARA ? HEAD[kind]! : TONE[t]!, at, runs[2 * p + 1]!); continue; }
+      if (ui.row(S.link, ID.link + to)) { followed = new TextDecoder().decode(md.subarray(to + 2, md.indexOf(41, to))); (globalThis as { open?: (url: string) => void }).open?.(followed); }
+      ui.text(md, TONE[3]!, at, runs[2 * p + 1]!);
+      ui.end();
+    }
+    ui.end();
+  }
+  ui.end();
+}
+function api(ui: Ui, w: number): void {
+  if (w !== laid) layout(ui, laid = w);
+  ui.col(S.view);
+  // The search is typed into a native <input>, as the name is: mount keeps it over the box inside this one.
+  ui.row(S.line); ui.size(w, -1);
+  ui.row(S.input, 0, focus === ID.find && SELECTED);
+  if (ui.bar(-1, -1, S.fill, ID.find)) focus = ID.find;
+  if (queryLength) { if (ui.row(S.clear, ID.clear)) { search(""); focus = ID.find; } ui.label(L.clear); ui.text(L.x, S.caret); ui.end(); }
+  ui.end();
+  const count = fmt.begin();
+  if (queryLength) count.u32(found).bytes(L.of);
+  ui.text(count.u32(entries).bytes(L.entries).end(), S.small);
+  ui.end();
+  ui.col(S.doc); ui.scrollSlot(docAt); ui.alpha(ui.spring(K.view, 255, 300, 0, 0));
+  for (let v = 0; v < drawn; v++) drawBlock(ui, v, w);
+  if (!drawn) ui.text(L.nothing, S.small);
+  ui.end();
+  ui.end();
+}
+
 // ── The sheet: its height and the scrim's darkness are springs; at 0 they are not drawn and take no clicks. It is
 // as wide as a phone allows, its text wrapped to fit, and it can be pulled down and let go to close ───────────────
 function sheet(ui: Ui): void {
@@ -341,6 +553,8 @@ function sheet(ui: Ui): void {
   // While it is held the spring follows the finger exactly; let go, it carries on from there, up or down.
   const rise = ui.spring(K.sheet, sheetOpen ? h - pull : 0, held === 1 ? 1 : 420, 0.3), dark = ui.spring(K.scrim, sheetOpen ? 150 : 0, 300);
   if (rise <= 0 && !dark) return;
+  // Under a mouse neither is a button, whatever a press does: an arrow, as over a dialog, until the sheet is dragged.
+  if (held !== 1 && (ui.hoveredId === ID.sheet || ui.hoveredId === ID.scrim)) ui.cursor = "default";
   if (ui.col(S.scrim, ID.scrim)) sheetOpen = false;
   ui.place(0, 0); ui.raise(); ui.alpha(dark);            // raised: over the page and whatever the page raised
   ui.label(L.none); ui.end();                            // pressed in passing, like the sheet: no control to a screen reader
@@ -365,11 +579,11 @@ function stats(ui: Ui): void {
 }
 
 /**
- * Opens a card that fades and rises in when the page loads, each a beat after the one before; true once it is in.
+ * Opens a card that fades and rises in when its tab opens, each a beat after the one before; true once it is in.
  * Close it with ui.end().
  */
 function openCard(ui: Ui, fill: boolean, n: number, title: Uint8Array, hint: Uint8Array): boolean {
-  const a = Math.max(0, ui.spring(K.card + n, 255, 450, 0, -1 - 160 * n));   // starting further below 0 delays it
+  const a = Math.max(0, ui.spring(K.card + n, 255, 450, 0, -1 - 160 * (n % 5)));   // starting further below 0 delays it
   ui.col(fill ? S.card : slim ? S.cardSlim : S.cardFit); ui.alpha(a); ui.shift(0, (255 - a) >> 3);
   ui.row(S.between); ui.text(title, S.h2); ui.text(hint, S.small); ui.end();
   return a === 255;
@@ -377,32 +591,37 @@ function openCard(ui: Ui, fill: boolean, n: number, title: Uint8Array, hint: Uin
 
 export function draw(ui: Ui): void {
   // Three cards over two in a wide window; one column on a phone; in between (a tablet, a phone on its side), pairs.
-  const wide = ui.width >= 1040, two = !wide && ui.width >= 700;
+  const wide = ui.width >= 1040, two = !wide && ui.width >= 700, inner = (ui.width | 0) - (wide || two ? 48 : 24);
   slim = !wide && !two;
   ui.col(S.window);
-  if (sheetOpen || menuOpen) ui.scroll(scroll[0]!); else ui.scrollSlot(scroll);   // the page stays put under a sheet or a menu
+  if (tab > 1) { if (sheetOpen || menuOpen) ui.scroll(scroll[0]!); else ui.scrollSlot(scroll); }   // the page stays put under a sheet or a menu
   // Wide, the page fills the window: the top row is as tall as its tallest card and the bottom row takes the rest.
   // Narrower, each card is as tall as its content and the page scrolls: wheel, touch drag and fling all come with
-  // scrollSlot().
-  if (wide) { ui.col(S.page); ui.size(-1, Math.max(ui.height | 0, 820)); } else ui.col(two ? S.page : S.pageNarrow);
+  // scrollSlot(). The table and the API fill the window at any width, and scroll what is in them.
+  ui.col(slim ? S.pageNarrow : S.page); if (wide || tab < 2) ui.size(-1, tab < 2 ? ui.height | 0 : Math.max(ui.height | 0, 820));
   if (!wide) ui.col(S.stack);
   ui.row(S.between);
   if (wide) ui.row(S.line);
   ui.text(L.title, S.h1);
-  if (wide) { ui.text(L.tagline, S.small); ui.end(); }
+  // The tabs: in the middle of a wide window's header, without making it taller; under a narrow one's.
+  if (wide) { ui.text(L.tagline, S.small); ui.end(); tab = segments(ui, TABS, ID.tab, K.tabs, tab, 92); ui.place((inner - 282) >> 1, -8); ui.end(); }
   stats(ui);
   ui.end();
-  if (!wide) { ui.text(L.tagline, S.small); ui.end(); }
-  if (wide || two) ui.row(S.gridTop);
-  openCard(ui, false, 0, L.controls, L.controlsHint); controls(ui); ui.end();
-  form(ui, openCard(ui, false, 1, L.form, L.formHint)); ui.end();
-  if (two) { ui.end(); ui.row(S.gridTop); }
-  openCard(ui, false, 2, L.queue, L.queueHint); queue(ui); ui.end();
-  if (wide) { ui.end(); ui.row(S.grid); }
-  openCard(ui, wide, 3, L.sales, L.salesHint); sales(ui, wide, two ? (((ui.width | 0) - 68) >> 1) - 40 : (ui.width | 0) - 56); ui.end();
-  if (two) ui.end();
-  openCard(ui, wide, 4, L.confetti, L.confettiHint); confetti(ui); ui.end();
-  if (wide) ui.end();
+  if (!wide) { ui.text(L.tagline, S.small); ui.end(); tab = segments(ui, TABS, ID.tab, K.tabs, tab, ((inner - 6) / 3) | 0); ui.end(); }
+  if (!tab) api(ui, Math.min(760, inner));
+  else if (tab < 2) table(ui);
+  else {
+    if (wide || two) ui.row(S.gridTop);
+    openCard(ui, false, 0, L.controls, L.controlsHint); controls(ui); ui.end();
+    form(ui, openCard(ui, false, 1, L.form, L.formHint)); ui.end();
+    if (two) { ui.end(); ui.row(S.gridTop); }
+    openCard(ui, false, 2, L.queue, L.queueHint); queue(ui); ui.end();
+    if (wide) { ui.end(); ui.row(S.grid); }
+    openCard(ui, wide, 3, L.sales, L.salesHint); sales(ui, wide, two ? (inner >> 1) - 50 : inner - 32); ui.end();
+    if (two) ui.end();
+    openCard(ui, wide, 4, L.confetti, L.confettiHint); confetti(ui); ui.end();
+    if (wide) ui.end();
+  }
   ui.end();
   ui.end();
   menu(ui);
@@ -411,26 +630,50 @@ export function draw(ui: Ui): void {
 }
 
 if (typeof document !== "undefined") {
-  // The name field's native input. Until it has the focus it lets every touch through to the canvas (so a swipe
-  // that starts on it scrolls the page, and a tap, seen by draw, focuses it); focused, it is all the browser's.
-  const name = Object.assign(document.createElement("input"), { placeholder: "Your name", ariaLabel: "Name", maxLength: 24, autocomplete: "name", enterKeyHint: "done" });
-  name.style.cssText = "position:absolute;box-sizing:border-box;margin:0;padding:0 12px;border:0;outline:0;background:none;color:#e6edf3;caret-color:#5b8cff;font:16px system-ui,sans-serif";
-  let showing = true;
-  const tend = (): void => {
-    if (focused !== (document.activeElement === name)) focused ? name.focus() : name.blur();
-    if (showing === covered) name.style.visibility = (showing = !covered) ? "" : "hidden";
-    name.style.pointerEvents = focused ? "" : "none";
-    swap();
+  // A field's native input. Until it has the focus it lets every touch through to the canvas (so a swipe that
+  // starts on it scrolls the page, and a tap, seen by draw, focuses it); focused, it is all the browser's.
+  const field = (id: number, typed: (value: string) => void, is: Record<string, string | number | boolean>): HTMLInputElement => {
+    const el = Object.assign(document.createElement("input"), is);
+    el.style.cssText = "position:absolute;box-sizing:border-box;margin:0;padding:0 12px;border:0;outline:0;background:none;color:#e6edf3;caret-color:#5b8cff;font:16px system-ui,sans-serif";
+    el.oninput = () => { typed(el.value); app?.invalidate(); };
+    el.onblur = el.onfocus = () => { focus = document.activeElement === el ? id : focus === id ? 0 : focus; app?.invalidate(); };
+    el.onkeydown = (e) => { if (e.key === "Enter" || e.key === "Escape") el.blur(); };
+    return el;
   };
+  const tend = (el: HTMLInputElement, id: number): void => {
+    if ((focus === id) !== (document.activeElement === el)) focus === id ? el.focus() : el.blur();
+    el.style.pointerEvents = focus === id ? "" : "none";
+  };
+  const name = field(ID.name, rename, { placeholder: "Your name", ariaLabel: "Name", maxLength: 24, autocomplete: "name", enterKeyHint: "done" });
+  // What is searched for is no word of a language: the phone's keyboard neither corrects it nor begins it with a capital.
+  const finder = field(ID.find, search, { placeholder: "Search the API", ariaLabel: "Search the API", maxLength: 48, autocomplete: "off", autocapitalize: "off", spellcheck: false, enterKeyHint: "search" });
+  finder.setAttribute("autocorrect", "off"); finder.style.padding = "0";
+  const api = document.getElementById("api")?.textContent ?? "";
+  let showing = true;
+  load(api);
   // The Ui is made here, not by mount, so that it outlives a canvas: the fourth switch changes renderer, and a
   // canvas keeps the kind of context it first gave out. The other renderer gets a new canvas, put after this one
-  // (so out of sight) until it has drawn a frame, and every spring carries on from where it was.
-  const ui = new Ui({ fonts: FONTS, extraChars: "Ü", maxNodes: 2048, maxQuads: 8192 });
+  // (so out of sight) until it has drawn a frame, and every spring carries on from where it was. The characters
+  // of the API that are not ASCII are named up front: the text is measured, to wrap it, before it is drawn.
+  const ui = new Ui({ fonts: FONTS, extraChars: "Ü▴▾✓" + [...new Set(api.replace(/[\0-\x7f]/g, ""))].join(""), maxNodes: 8192, maxQuads: 8192 });
   let canvas = document.querySelector("canvas")!, app: MountedApp | undefined, noGpu = false;
+  // The tab is in the address, so that a reload opens the same one and a link can open any of them.
+  const HASH = ["#api", "#table", "#widgets"], hashed = (): void => { tab = Math.max(0, HASH.indexOf(location.hash)); app?.invalidate(); };
+  addEventListener("hashchange", hashed); hashed();
+  let named = tab;
+  // ?nofind in the address leaves Ctrl/Cmd+F to the browser, whose find bar then has only the mirror to search.
   const start = (on: HTMLCanvasElement, gl: boolean): Promise<void> => mount(on, {
-    ui, clearColor: BG, draw, ...(gl ? { api: "webgl2" } : {}),
-    onFrame(ms, quads) { frameUs += (((ms * 1000) | 0) - frameUs) >> 2; quadCount = quads; tend(); },
-    onPointer(e) { if (e.type === "pointerdown") name.blur(); return false; },   // a press on the canvas ends the typing, and still presses
+    ui, clearColor: BG, draw, find: !location.search.includes("nofind"), ...(gl ? { api: "webgl2" } : {}),
+    onFrame(ms, quads) {
+      frameUs += (((ms * 1000) | 0) - frameUs) >> 2; quadCount = quads;
+      tend(name, ID.name); tend(finder, ID.find);
+      if (showing === covered) name.style.visibility = (showing = !covered) ? "" : "hidden";
+      if (!queryLength && finder.value.trim()) finder.value = "";   // the search was cleared by its button
+      if (named !== tab) history.replaceState(null, "", HASH[named = tab]);
+      swap();
+    },
+    // A press on the canvas ends the typing, and still presses; one on the button that clears the search leaves the keyboard up.
+    onPointer(e, ui) { if (e.type === "pointerdown" && ui.hitTest(e.offsetX, e.offsetY) !== ID.clear) { name.blur(); finder.blur(); } return false; },
     onKeyDown(e, ui) {
       const step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0, song = songs.id.indexOf(ui.focusedId - ID.song);
       if (e.key === "Escape" && (menuOpen || sheetOpen)) menuOpen = sheetOpen = false;
@@ -446,7 +689,7 @@ if (typeof document !== "undefined") {
     const changed = on !== canvas;
     // The canvas left behind gives its WebGL2 context back at once (a browser keeps only so many alive).
     if (changed) { if (webgl) canvas.getContext("webgl2")?.getExtension("WEBGL_lose_context")?.loseContext(); canvas.remove(); canvas = on; }
-    app = made; app.pin(name, ID.name);
+    app = made; app.pin(name, ID.name); app.pin(finder, ID.find);
     webgl = app.api === "webgl2";
     if (webgl && !gl) { noGpu = true; sw[3] = 1; if (changed) toast(L.noGpu, 0); }   // asked for WebGPU, and there is none
     else if (changed) toast(webgl ? L.nowGl : L.nowGpu);
@@ -466,8 +709,5 @@ if (typeof document !== "undefined") {
     app.destroy(); app = undefined; canvas.after(next);
     start(next, gl).catch(() => { next.remove(); sw[3] = +webgl; toast(gl ? L.noGl : L.noGpu, 0); return start(canvas, webgl); });
   };
-  name.oninput = () => { rename(name.value); app?.invalidate(); };
-  name.onblur = name.onfocus = () => { focused = document.activeElement === name; app?.invalidate(); };
-  name.onkeydown = (e) => { if (e.key === "Enter" || e.key === "Escape") name.blur(); };
   start(canvas, false).catch((e: Error) => { document.body.textContent = `This demo needs WebGPU or WebGL2. ${e.message}`; });
 }

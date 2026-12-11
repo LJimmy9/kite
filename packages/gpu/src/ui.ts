@@ -28,6 +28,7 @@ export type Style = number & { readonly __brand: "Style" };
 export interface StyleInput {
   /** Width: FIT (default), GROW, or pixels. */ readonly w?: number;
   /** Height: FIT (default), GROW, or pixels. */ readonly h?: number;
+  /** Padding in pixels on every side; `padX` (left and right) and `padY` (top and bottom) each override it. */
   readonly pad?: number; readonly padX?: number; readonly padY?: number;
   /** Space between children (may be negative, to overlap them). */ readonly gap?: number;
   /** Cross-axis alignment of children (START, CENTER, END, STRETCH); for text, its horizontal alignment. */ readonly align?: number;
@@ -81,12 +82,12 @@ export interface UiInternal {
   /** Set by mount: draws a frame soon (invalidate()). The draggable id under a press; hovers what is under a still pointer. */
   Z: (() => void) | null; readonly dg: number; readonly dh: number; h(): boolean; lf(rest?: boolean): boolean; cs(): boolean;
   /**
-   * Whether the pointer is over selectable text; selects the word (1) or the whole text (2) at the point last hit-tested.
+   * Selects the word (1) or the whole text (2) at the point last hit-tested.
    * `th`: the pointer is a finger, so a selection has a handle at each end, to drag it by. Where they are is in
    * B[22…27]: x, the top of its line and the line's height of the first, then of the last (0: out of sight, -1:
    * under something drawn later that takes presses, a sheet's scrim). `dm`: the pressed node's hold has begun.
    */
-  ot(): boolean; su(unit: number): boolean; th: number; readonly dm: number;
+  su(unit: number): boolean; th: number; readonly dm: number;
   /**
    * What the last frame showed, for the page's mirror of it (the Tab key, a screen reader): calls `see` for each
    * node that can be pressed and each text outside one, in draw order, with the part of its box that shows in
@@ -103,7 +104,7 @@ const MAX_DEPTH = 32, LAYOUT_UNDERFLOW = 1, LAYOUT_TOO_DEEP = 2;
 /** AUTO ids start here, above any id an app picks, and stay small integers for V8 (below 2^30). */
 const AUTO_BASE = 1 << 29;
 /** What is pressed while a press on text may become a selection: no node's id. */
-const TEXT = -2, DEC = new TextDecoder();
+const TEXT = -2, DEC = new TextDecoder(), ENC = new TextEncoder();
 // A word, as browsers have it: letters, digits, "_" and what lies beyond ASCII other than punctuation and symbols
 // (the Latin-1 ones, U+2000…2BFF, U+3000…303F and past U+FFFF: “ ” — − · … → 、 and emoji), with the apostrophe
 // (' or ’) between two of those (it's) and the "," or "." between two digits (178,648.50). Whether byte `i` of
@@ -157,7 +158,8 @@ const MAX_LISTS = 16, WHEEL_PX_PER_ROW = 32, NO_SLOT = new Uint32Array(1);
 //   would be boxed), 16 the time draw asked to be woken at (0: none), 17–18 the point being hit-tested,
 //   19 `speed` (as a field, its first fraction would change the field's type and de-optimise every method),
 //   20–21 how far the node dropped this frame was dragged, 22–27 the selection's handles (UiInternal.th), 28–29 how far
-//   from the selection's end the pointer dragging it was pressed, 30 when the last scroll's thumb came up.
+//   from the selection's end the pointer dragging it was pressed, 30 when the last scroll's thumb came up, 31 which
+//   of the places it counted find() selected (from 1), 32–35 where the two ends of that went when it was scrolled to.
 // Modifiers (mo, Float64): 6 slots each, in node order: node offset, type, then up to four values. Types: 0 alpha
 //   (0–255), 1 shift (dx, dy), 2 colour (high and low 16 bits), 3 glide (key, parent offset, ms, bounce), 4 size
 //   (w, h), 5 raise, 6 label (start and length of its bytes, which are in ml[modifier index]), 7 range (value, min, max).
@@ -243,33 +245,38 @@ export class Ui {
   //   tm/sp  toggles a sweep reached since the last draw   pv  what it sets them to
   //   se  the selection: its anchor and far end (node, byte), then the same two in reading order (a node of 0: none),
   //       then the text position last found under the pointer that drags its far end, the unit it grows by (1 words,
-  //       2 whole texts) with the bytes of the one it began on, and wd()'s answer
+  //       2 whole texts) with the bytes of the one it began on, wd()'s answer, and whether find() made it (it may
+  //       then be in a button's label)
   //   cb  the byte ca() found                 co  colours: the selection's, the focus ring's, the handles', the thumb's
   //   sw  the slot that was scrolled last, while its thumb shows (since B[30]; -1: since the frame to come)
   //   th  the selection has handles (UiInternal)
-  //   ra/rf  the bytes its two ends were made on: when a frame draws other text in their place, it is let go
+  //   ra/rf  the bytes its two ends were made on: when a frame draws other text in their place, it is let go (what
+  //       find() selected: when the two texts it ends in say anything else)
   //   ax/an  what the frame showed that a mirror of it holds (sem()): pairs of a node and the hit count before it
-  //   ml  the bytes of label()s, by modifier   fo  the focused id   rv  the keyboard has just arrived on it   sy  say()'s text
+  //   ml  the bytes of label()s, by modifier   fo  the focused id   rv  the keyboard has just arrived on it (1), or find() on a text (2; 3: it was scrolled to)   sy  say()'s text
+  //   fh  hs() of what find() selected   cu  the cursor draw asked for in this frame, or ""
   // Methods: w build, l measure, R lay out + encode, E encode glyphs, n/o add node/container, j "was id clicked",
   // g pointer update, gN/gQ grow nodes/quads, z set device pixel ratio, am add modifier, q motion entry for a key,
   // gA rebuild the motion table, st spring step, h hover what is under the pointer, ca the text position nearest a
   // point, sx move the selection's end, su select a unit, ot pointer over text, vb the visible part of a node's box,
   // le the last node of a subtree (down its last children), tx the text of a range of nodes, fm a node's modifier
-  // of one type (6 label(), 7 range()) or -1, sa the scrollSlot() list before list i whose container a node is in, or -1.
+  // of one type (6 label(), 7 range()) or -1, sa the scrollSlot() list before list i whose container a node is in, or -1,
+  // hs a hash of the two texts the selection ends in.
   declare private a: FontAtlas; declare private r: Style; declare private co: Int32Array;
   private quadBuffer = new ArrayBuffer(0); private f = new F32(0); private u = new I32(0); private c = new F32(0);
   private F = new F32(0); private I = new I32(0); private H = new F32(0); private D = new U32(0); private T: Uint8Array[] = []; private ax = new I32(0);
-  private S = new I32(32); private B = new Float64Array(31); private rl = new I32(32); private Z: (() => void) | null = null;
-  private mo = new Float64Array(192); private as = new Float64Array(72); private dl = new I32(32); private tm = new I32(16); private se = new I32(15);
+  private S = new I32(32); private B = new Float64Array(36); private rl = new I32(32); private Z: (() => void) | null = null;
+  private mo = new Float64Array(192); private as = new Float64Array(72); private dl = new I32(32); private tm = new I32(16); private se = new I32(16);
   private ak = new I32(0); private af = new I32(0); private av = new Float64Array(0); private aK = new I32(0); private aF = new I32(0); private aV = new Float64Array(0);
   private sn = new I32(MAX_LISTS); private sr = new I32(MAX_LISTS); private sm = new U32(MAX_LISTS); private ss = new Array<Uint32Array>(MAX_LISTS).fill(NO_SLOT);
   private v = 0; private p = 0; private k = 0; private d = 0; private N = 0; private Q = 0; private C = 0; private K = 1; private e = 0; private P = 0; private y = 0;
   private V = 0; private oQ = 0; private lb = 0; private ai = 0; private sc = 0; private wa = 0; private W = 0; private G = 0; private A = 0; private fc = 0; private pd = 0;
   private mn = 0; private ac = 0; private dn = 0; private dg = 0; private dm = 0; private dk = 0; private dh = 0; private pv = 0; private sp = 0; private cb = 0; private an = 0;
-  private fo = 0; private rv = 0; private th = 0; private sw: Uint32Array | null = null; private sy = ""; private ra: Uint8Array | undefined = undefined; private rf: Uint8Array | undefined = undefined; private ml: Uint8Array[] = [];
+  private fo = 0; private rv = 0; private fh = 0; private th = 0; private sw: Uint32Array | null = null; private sy = ""; private cu = ""; private ra: Uint8Array | undefined = undefined; private rf: Uint8Array | undefined = undefined; private ml: Uint8Array[] = [];
   /** Springs and glides arrive at once: set from the system's "reduce motion" setting by mount(). */
   still = false;
   readonly [UI_INTERNAL] = this as unknown as UiInternal;
+  /** A Ui of its own, for when mount() should be handed one (`{ ui }`) or frames are driven by hand, as in a test. */
   constructor(o: UiOptions) {
     this.a = FontAtlas.create(o.fonts, (globalThis as { devicePixelRatio?: number }).devicePixelRatio || 1, o.extraChars); this.r = o.rootStyle ?? S_ROOT;
     const sel = o.selection ?? 0x3b82f670; this.co = new I32([sel, o.focusRing ?? 0x93c5fdff, sel | 255, o.scrollbar ?? 0x80808099]); this.B[19] = 1; this.B[9] = this.B[10] = -1;
@@ -288,9 +295,25 @@ export class Ui {
     this.f = new F32(buf, 0, qF); this.u = new I32(buf, 0, qF); this.c = new F32(buf, qB + 16, MAX_CLIPS * 4); this.V++;
   }
 
+  /** The ids of the interactive node under the pointer, of the one held down and of the one clicked in this frame; 0 for none. */
   get hoveredId() { return this.v; }
   get pressedId() { return this.p; }
   get clickedId() { return this.k; }
+  /**
+   * What a press where the pointer is would do, as a CSS cursor (mount() gives it to the canvas): "grab" over a
+   * node made draggable and "grabbing" while one is dragged, "pointer" over anything else that can be pressed,
+   * "text" over text that can be selected and for as long as a drag is selecting it, else "default". To say
+   * otherwise, set it in draw, which holds for that frame: `if (ui.hoveredId === id) ui.cursor = "ew-resize"`.
+   */
+  set cursor(css: string) { this.cu = css; }
+  get cursor(): string {
+    const { dg, dl, v } = this;
+    if (this.cu) return this.cu;
+    if (dg && this.dm) return dg < 0 ? "text" : this.dh & 0x10000 ? "pointer" : "grabbing";
+    for (let i = this.dn << 1; (i -= 2) >= 0; ) if (dl[i] === v) return dl[i + 1]! & 0x10000 ? "pointer" : "grab";
+    return v ? "pointer" : this.ot() ? "text" : "default";
+  }
+  /** How many quads, and how many boxes that take the pointer, the last frame came to. */
   get quadCount() { return this.Q; }
   get hitCount() { return this.C; }
   /**
@@ -475,7 +498,8 @@ export class Ui {
   /**
    * The text position nearest the point in B[17…18]: returns the node of the selectable text drawn in the last frame
    * and not covered that is closest (above and below count before left and right; 0: there is none), and leaves the
-   * byte in `cb` and the distance in B[0] (0: the point is on the text's box).
+   * byte in `cb` and the distance in B[0] (0: the point is on the text's box, or up to 3 px above or below it, so
+   * that between the lines of a paragraph is on it, as on a page).
    */
   private ca(): number {
     const { F: nf, I: ni, B: b, a: at, ax } = this, x = b[17]!, y = b[18]!;
@@ -485,12 +509,12 @@ export class Ui {
       // there (a sheet's scrim): the topmost hit box at its point nearest the pointer is one from before it.
       const no = ax[k]!;
       if ((ni[no]! & 7) !== 3 || !this.vb(no)) continue;
-      const e = (y < b[1]! ? b[1]! - y : y > b[3]! ? y - b[3]! : 0) * 4096 + (x < b[0]! ? b[0]! - x : x > b[2]! ? x - b[2]! : 0);
+      const dy = y < b[1]! ? b[1]! - y : y > b[3]! ? y - b[3]! : 0, e = (dy > 3 ? dy - 3 : 0) * 4096 + (x < b[0]! ? b[0]! - x : x > b[2]! ? x - b[2]! : 0) + dy / 1024;
       if (e >= d) continue;
       b[17] = x < b[0]! + 1 ? b[0]! + 1 : x > b[2]! - 1 ? b[2]! - 1 : x; b[18] = y < b[1]! + 1 ? b[1]! + 1 : y > b[3]! - 1 ? b[3]! - 1 : y;
       if (this.hx() < ax[k + 1]!) { d = e; best = no; }
     }
-    b[0] = d; b[17] = x; b[18] = y;
+    b[0] = d < .01 ? 0 : d; b[17] = x; b[18] = y;
     if (best) {
       const o = ni[best + 5]!, f = (si[((ni[best]! >>> 4) & 0xffff0) + 5]! >>> 4) & 255;
       this.cb = at.mi(f, this.T[best >> 4]!, o, ni[best + 6]!, nf, best + 14, (x - nf[best + 12]!) * at.d) - o;
@@ -508,7 +532,7 @@ export class Ui {
   /** Moves the selection's far end to `byte` of text node `no`, and with `anchor` its near end too; keeps se[4…7] in reading order. */
   private sx(no: number, byte: number, anchor: boolean) {
     const s = this.se;
-    if (anchor) { s[0] = no; s[1] = byte; this.ra = this.T[no >> 4]; }
+    s[15] = 0; if (anchor) { s[0] = no; s[1] = byte; this.ra = this.T[no >> 4]; }
     const a = s[0]!, ab = s[1]!, fwd = a < no || (a === no && ab <= byte);
     s[2] = no; s[3] = byte; this.rf = this.T[no >> 4]; s[4] = fwd ? a : no; s[5] = fwd ? ab : byte; s[6] = fwd ? no : a; s[7] = fwd ? byte : ab;
   }
@@ -544,9 +568,39 @@ export class Ui {
    * Texts on one line are joined by a tab where there is space between them, and lines by "\n" unless the line
    * before ends in a space, as lines wrapped by breakLines() do: a paragraph comes out as one line.
    */
-  selectedText(): string { const s = this.se; return this.tx(s[4]!, s[5]!, s[6]!, s[7]!, 3); }
-  /** The text of nodes `s0` (from byte `b0`) to `s1` (up to byte `b1`): what can be selected, and with `kinds` 4 button labels too. */
-  private tx(s0: number, b0: number, s1: number, b1: number, kinds: number): string {
+  selectedText(): string { const s = this.se; return this.tx(s[4]!, s[5]!, s[6]!, s[7]!, s[15] ? 4 : 3); }
+  /**
+   * Selects the next place where the text that can be selected, or a button's label, says `text`, in either case,
+   * and scrolls it into view: what a find bar does (mount() opens one on Ctrl/Cmd+F). `step` 1 looks on from the
+   * end of the selection and -1 back from its start, round to the other end after the last; 0, for a text still
+   * being typed, starts where the selection does. Returns how many places say it (0: the selection is left alone).
+   * It reads the text as selectedText() gives it, of what the last frame drew: not the rows a list has yet to draw.
+   */
+  find(text: string, step = 0): number {
+    const s = this.se, map: number[] = [], hits: number[] = [], raw = this.tx(16, 0, 1 << 30, 1 << 30, 4, map), low = raw.toLowerCase(), fold = low.length === raw.length;
+    const all = fold ? low : raw, want = fold ? text.toLowerCase() : text, n = want.length, from = this.tx(16, 0, s[step > 0 ? 6 : 4]!, s[step > 0 ? 7 : 5]!, 4).length;
+    let before = 0;
+    for (let i = n ? all.indexOf(want) : -1; i >= 0; i = all.indexOf(want, i + n)) { hits.push(i); if (step < 0 ? i + n <= from : i < from) before++; }
+    const count = hits.length, which = count && (step < 0 ? before + count - 1 : before) % count;
+    // Each end of it is in the last text that starts before it: so many bytes in, as its characters come to.
+    for (let end = 0; end < 2 && count; end++) {
+      const at = hits[which]! + end * n; let j = map.length - 2;
+      while (j && map[j]! > at - end) j -= 2;
+      this.sx(map[j + 1]!, ENC.encode(raw.slice(map[j], at)).length, !end);
+    }
+    if (count) { s[15] = 1; this.rv = 2; this.fh = this.hs(); this.B[31] = which + 1; this.Z?.(); }
+    return count;
+  }
+  /** A hash of the two texts the selection ends in; 0 when one of them is no text the last frame drew. */
+  private hs(): number {
+    const s = this.se, ni = this.I, a = s[4]!, z = s[6]!;
+    return a && z < this.N << 4 && (ni[a]! & 7) > 2 && (ni[z]! & 7) > 2 ? hash(hash(0, this.T[a >> 4]!, ni[a + 5]!, ni[a + 6]!), this.T[z >> 4]!, ni[z + 5]!, ni[z + 6]!) : 0;
+  }
+  /**
+   * The text of nodes `s0` (from byte `b0`) to `s1` (up to byte `b1`): what can be selected, and with `kinds` 4 button
+   * labels too. `map` is given where in it each node's text begins: pairs of that and the node.
+   */
+  private tx(s0: number, b0: number, s1: number, b1: number, kinds: number, map?: number[]): string {
     // Inside draw (a Copy button's click), what was drawn is still the frame before: the one the selection was made on.
     const { F: nf, I: ni } = this, mark = (this.e ? 1 : 0) - this.fc, end = (this.e ? this.T.length : this.N) << 4;
     let out = "", last = 0, c = 0;
@@ -557,7 +611,7 @@ export class Ui {
       if (to <= from) continue;
       const t = this.T[no >> 4]!, sameLine = last > 0 && nf[no + 9]! < nf[last + 9]! + nf[last + 11]! && nf[last + 9]! < nf[no + 9]! + nf[no + 11]!;
       if (last) out += sameLine ? (nf[no + 12]! - nf[last + 12]! - nf[last + 7]! > 2 ? "\t" : "") : c === 32 || c === 10 ? "" : "\n";
-      out += DEC.decode(t.subarray(o + from, o + to)); last = no; c = t[o + to - 1]!;
+      map?.push(out.length, no); out += DEC.decode(t.subarray(o + from, o + to)); last = no; c = t[o + to - 1]!;
     }
     return out;
   }
@@ -998,7 +1052,7 @@ export class Ui {
     // Draw again after a click or drop, or after the atlas gained characters (so draw's measure() calls see them).
     if (this.m() || this.y) { b[8] = 0; this.w(draw); }
     const s = this.se, T = this.T;
-    if (s[0] && (T[s[0] >> 4] !== this.ra || T[s[2]! >> 4] !== this.rf)) s.fill(0);
+    if (s[0] && (T[s[0] >> 4] !== this.ra || T[s[2]! >> 4] !== this.rf || (s[15] && this.hs() !== this.fh))) s.fill(0);
     this.l(); if (this.m()) this.l();
     for (let tries = 0; tries < 4; tries++) {
       this.oQ = 0; this.R(width, height);
@@ -1018,7 +1072,7 @@ export class Ui {
   /** Runs `draw` to build the node tree, starting from an empty root, and checks row()/col()/end() balance. */
   private w(draw: (ui: Ui) => void) {
     // Reset the root (node 0): no children, the root style.
-    this.B[16] = 0; this.N = this.e = 1; this.P = this.y = this.lb = this.ai = this.sc = this.mn = this.dn = this.pd = this.I[2] = this.I[3] = this.I[4] = this.S[0] = this.F[7] = 0;
+    this.cu = ""; this.B[16] = 0; this.N = this.e = 1; this.P = this.y = this.lb = this.ai = this.sc = this.mn = this.dn = this.pd = this.I[2] = this.I[3] = this.I[4] = this.S[0] = this.F[7] = 0;
     this.I[0] = this.r << 8;
     draw(this);
     const open = this.e - 1, errors = this.lb;
@@ -1237,7 +1291,7 @@ export class Ui {
           // Text that can be selected says so, and where its glyphs start, for ca() and selectedText().
           nf[no + 12] = tx;
           if (kind === 3) { ni[no + 13] = sm & 0x40000 ? 0 : -frameNo; if (!(sm & 0x40000)) { ax[an] = no; ax[an + 1] = hitCount; an += 2; } }
-          if (no >= s0 && no <= s1 && ni[no + 13] === -frameNo) {
+          if (no >= s0 && no <= s1 && (kind > 3 ? se[15] : ni[no + 13] === -frameNo)) {
             // The selected part of this text: one box behind its glyphs. The first and the last such text, in or out
             // of sight, are where the selection's handles go.
             const from = no > s0 ? 0 : b0 < len ? b0 : len, to = no === s1 && b1 < len ? b1 : len;
@@ -1305,12 +1359,25 @@ export class Ui {
       ni[raised[r]!]! &= 0xffffff; ev = raised[r]!;
     }
 
-    // The keyboard has just arrived on the focused node: whatever scrolls itself around it scrolls until all of it
-    // shows (or, of one too tall, its top) with 8 px to spare, and the next frame looks again.
-    if (ring && this.rv && !(this.rv = 0)) for (let i = this.sc; (i = this.sa(ring, i)) >= 0; ) {
-      const p = this.sn[i]!, k = 9 - (ni[p]! & 7), slot = this.ss[i]!, at = slot[0]!, up = nf[ring + k]! - nf[p + k]! - 8, down = up + 16 + nf[ring + k + 2]! - nf[p + k + 2]!;
-      slot[0] = Math.max(0, Math.min(this.sm[i]!, at + (up < 0 ? up : down > 0 ? Math.min(up, down) : 0)));
-      if (slot[0] !== at) this.rv = this.A = 1;
+    // The keyboard has just arrived on the focused node (rv 1): whatever scrolls itself around it scrolls until all of
+    // it shows (or, of one too tall, its top) with 8 px to spare, and the next frame looks again. The text find()'s
+    // selection ends in (rv 2) is brought to the middle instead when it doesn't show, as a browser's find does. A
+    // list that draws its rows by where it has scrolled to then has other rows in those nodes: the frame after
+    // (rv 3) the selection goes to the text now drawn where its two ends went.
+    const rv = this.rv, show = rv > 1 ? se[2]! : ring;
+    if (rv > 2) {
+      if (this.hs() !== this.fh) {
+        hb[17] = hb[32]!; hb[18] = hb[33]!; const a = this.ca(), ab = this.cb; hb[17] = hb[34]!; hb[18] = hb[35]!; const z = this.ca();
+        if (a && z) { this.sx(a, ab, true); this.sx(z, this.cb, false); se[15] = 1; this.fh = this.hs(); }
+      }
+      this.rv = 2; this.A = 1;
+    } else if (show && rv && !(this.rv = 0)) {
+      hb[32] = nf[s0 + 12]! + nf[s0 + 14]!; hb[33] = nf[s0 + 9]! + nf[s0 + 11]! / 2; hb[34] = nf[s1 + 12]! + nf[s1 + 15]!; hb[35] = nf[s1 + 9]! + nf[s1 + 11]! / 2;
+      for (let i = this.sc; (i = this.sa(show, i)) >= 0; ) {
+        const p = this.sn[i]!, k = 9 - (ni[p]! & 7), slot = this.ss[i]!, at = slot[0]!, up = nf[show + k]! - nf[p + k]! - 8, down = up + 16 + nf[show + k + 2]! - nf[p + k + 2]!;
+        slot[0] = Math.max(0, Math.min(this.sm[i]!, at + (up >= 0 && down <= 0 ? 0 : rv > 1 ? (up + down) / 2 : up < 0 ? up : Math.min(up, down))));
+        if (slot[0] !== at) { this.rv = rv > 1 ? 3 : 1; this.A = 1; hb[24 + k]! -= slot[0] - at; hb[26 + k]! -= slot[0] - at; }
+      }
     }
     if (ring && this.vb(ring) && qO < maxQ) {
       // The focus ring: around the part of the focused node that shows, over everything, 2 px wide.

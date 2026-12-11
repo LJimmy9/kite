@@ -161,6 +161,10 @@ export class IndexList extends NumList<Uint32Array> {
   sortByKey(k: NumericKeys, asc = true): void { sortByKey(this.items, this.count[0], k, asc); }
 }
 
+/**
+ * A queue of bytes of a fixed capacity in an Arena: write() takes as many as there is room for and read() hands
+ * out the oldest, each returning how many bytes it moved.
+ */
 export class ByteRing {
   private declare readonly h: Uint32Array;
   private declare readonly b: Uint8Array;

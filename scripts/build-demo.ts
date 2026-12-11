@@ -3,7 +3,8 @@
 //   npm run demo
 //
 // The library (only what the demo imports) is bundled and minified into one line. The demo follows it as written:
-// its types are blanked out, nothing else changes, so the page's source is the example.
+// its types are blanked out, nothing else changes, so the page's source is the example. API.md goes in as it is,
+// in a script element of its own: the demo's API tab draws it.
 import { writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
@@ -11,7 +12,8 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { build, transform } from "esbuild";
 
-const ROOT = join(import.meta.dirname, ".."), source = await readFile(join(ROOT, "demo/demo.ts"), "utf8");
+const ROOT = join(import.meta.dirname, ".."), source = await readFile(join(ROOT, "demo/demo.ts"), "utf8"), api = await readFile(join(ROOT, "API.md"), "utf8");
+if (/<\/script|<!--/i.test(api)) throw Error("API.md holds what would end the element it is put in");
 
 // `import { a, type B } from "@kite/x";` → the names to bundle, and to destructure from the bundle's global.
 const names: string[] = [], reexports: string[] = [];
@@ -52,6 +54,8 @@ const html = `<!doctype html>
   canvas { display: block; width: 100%; height: 100%; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
 </style>
 <canvas></canvas>
+<script type="text/markdown" id="api">
+${api}</script>
 <script type="module">
 // @kite/mem and @kite/gpu: the parts this page uses, bundled and minified by \`npm run demo\`.
 ${library.replaceAll("</script", "<\\/script")}
@@ -63,4 +67,4 @@ ${demo.replaceAll("</script", "<\\/script")}
 `;
 writeFileSync(join(ROOT, "demo.html"), html);
 const kb = (text: string | Buffer): string => (Buffer.byteLength(text) / 1024).toFixed(1) + " kB";
-console.log(`demo.html  ${kb(html)} (${kb(gzipSync(html))} gzipped): library ${kb(library)}, demo ${kb(demo)} in ${demo.split("\n").length} lines`);
+console.log(`demo.html  ${kb(html)} (${kb(gzipSync(html))} gzipped): library ${kb(library)}, demo ${kb(demo)} in ${demo.split("\n").length} lines, API.md ${kb(api)}`);

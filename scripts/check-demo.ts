@@ -1,7 +1,8 @@
 // Drives demo.html in headless Chrome over the DevTools Protocol and checks what a Node test can't see: that the
 // shaders compile on a real GPU, that animations run and then stop, that an idle page draws nothing, that
 // animating allocates nothing, that text can be selected and the keyboard and a screen reader reach every control,
-// and that on a phone-sized screen every gesture works under a finger.
+// that on a phone-sized screen every gesture works under a finger, and that the API tab's search field, the find
+// bar and the table do what they should with a mouse and with a finger.
 //
 //   npm run demo && npm run demo:check          (--shots <dir> keeps screenshots; --headed opens a window;
 //                                                --webgl2 runs it all on the fallback, as a browser without WebGPU;
@@ -30,6 +31,9 @@ const middle = async (id: number): Promise<[number, number]> => {
   if (!r) throw Error(`node ${id} is not on screen`);
   return [r[0]! + r[2]! / 2, r[1]! + r[3]! / 2];
 };
+// Loads the page afresh on one of its tabs (the address names it; a query of its own makes it a new page each time).
+let loads = 0;
+const open = (tab = "#widgets", more = ""): Promise<void> => navigate(page, `${pathToFileURL(file).href}?${++loads}${more}${tab}`);
 const frames = (): Promise<number> => js("frames");
 const shot = async (name: string): Promise<void> => { if (shots) await screenshot(page, join(shots, `${name}.png`)); };
 /** Waits until no frame has been drawn for `quiet` ms; returns how many were drawn and for how long. */
@@ -47,7 +51,9 @@ async function settle(quiet = 400, limit = 15000): Promise<{ drawn: number; ms: 
 const setViewport = (width: number, height: number, mobile = false, deviceScaleFactor = 2): Promise<unknown> =>
   page.send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor, mobile });
 type Form = { name: string; plan: number; seats: number; yearly: boolean; agreed: boolean; menuOpen: boolean; focused: boolean };
-type State = { switches: number[]; webgl2: boolean; days: number[]; year: number; pinned: number; sheetOpen: boolean; queue: number[]; scroll: number; particles: number; form: Form };
+type Table = { by: number; rising: boolean; chosen: number; scroll: number; first: number; cents: number };
+type Api = { query: string; found: number; entries: number; blocks: number; lines: number; scroll: number; followed: string; searching: boolean };
+type State = { switches: number[]; webgl2: boolean; days: number[]; year: number; pinned: number; sheetOpen: boolean; queue: number[]; scroll: number; particles: number; form: Form; tab: number; table: Table; api: Api };
 const key = (name: string, code: number, more: object = {}): Promise<unknown> => page.send("Input.dispatchKeyEvent", { type: "keyDown", key: name, code: name, windowsVirtualKeyCode: code, ...more });
 const state = (): Promise<State> => js<State>("peek()");
 // The selection: its text, its two handles (x, top of the line, line height: 0 when there is none), where an item of its
@@ -83,7 +89,7 @@ try {
       t.n++; t.sum += ms; if (ms > t.max) t.max = ms; if (now - t.last > 25 && now - t.last < 100) t.late++; t.last = now; };
     self.requestAnimationFrame = (f) => { self.frames++; callback = f; return raf(run); }; }` });
   await setViewport(1280, 820);
-  await navigate(page, pathToFileURL(file).href);
+  await open();
   await started();
   console.log(`Chrome ${(await page.send<{ product: string }>("Browser.getVersion")).product.split("/")[1]}, GPU: ${await js<string>("navigator.gpu ? navigator.gpu.requestAdapter().then((a) => a.info.vendor + ' ' + a.info.architecture) : 'WebGPU hidden, drawing with WebGL2'")}`);
 
@@ -242,12 +248,12 @@ try {
   await mouseSweep([120, 36], [300, 36]); await sleep(150); await shot("8-selected");
   const dragged = await picked();
   await key("c", 67, { modifiers: 4, commands: ["copy"] }); await sleep(100);
-  await click(page, 640, 60); await sleep(100);
+  await click(page, 900, 60); await sleep(100);
   check(dragged.length > 10 && "springs, glides and fades with no animation state".includes(dragged) && (await js<string>("self.copied")) === dragged && !(await js<boolean>("app.ui.hasSelection")), `dragging across text selects it ("${dragged}"), copying copies it, and a click on nothing lets it go`);
   // A second press selects its word at once and, held and dragged on, whole words on either side of it; a third, the text.
   const press = async (n: number): Promise<string> => { for (let i = 1; i <= n; i++) { if (i > 1) await mouse(page, "mouseReleased", 190, 36, 1, i - 1); await mouse(page, "mousePressed", 190, 36, 1, i); } await sleep(100); return picked(); };
   const one = await press(2); await mouse(page, "mouseMoved", 280, 36, 1); await sleep(60); const right = await picked(); await mouse(page, "mouseMoved", 130, 36, 1); await mouse(page, "mouseReleased", 130, 36, 1, 2); await sleep(100);
-  const leftward = await picked(), line = "springs, glides and fades with no animation state", tripled = await press(3); await mouse(page, "mouseReleased", 190, 36, 1, 3); await click(page, 640, 60); await sleep(100);
+  const leftward = await picked(), line = "springs, glides and fades with no animation state", tripled = await press(3); await mouse(page, "mouseReleased", 190, 36, 1, 3); await click(page, 900, 60); await sleep(100);
   check(/^\w+$/.test(one) && right.startsWith(one + " ") && leftward.endsWith(" " + one) && ` ${line} `.includes(` ${right} `) && ` ${line} `.includes(` ${leftward} `) && tripled === line && !(await picked()),
     `a double click's press selects the word ("${one}"), dragged on it takes whole words on either side ("${right}", "${leftward}"), and a triple click's the text`);
   // A switch's label is text like any other, beside the switch and not part of it.
@@ -267,14 +273,14 @@ try {
   await js(`(Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true }), self.copied = "", 0)`); await rightClick();
   const old = await menuAt(); if (old) await click(page, ...old); await sleep(150);
   check(!!old && (await js<string>("self.copied")).slice(-200) === everything.slice(-200), "and where the page has no navigator.clipboard, Copy copies the old way (also with the caret left in the name field)");
-  await js("delete navigator.clipboard"); await click(page, 640, 60); await sleep(100);
+  await js("delete navigator.clipboard"); await click(page, 900, 60); await sleep(100);
   const focus = (): Promise<string> => js(`(() => { const a = document.activeElement; return [a.dataset.k, a.role, a.ariaChecked, a.textContent].join("|"); })()`);
   const tree = async (): Promise<string[]> => (await page.send<{ nodes: { role?: { value: string }; name?: { value: string } }[] }>("Accessibility.getFullAXTree")).nodes.map((n) => `${n.role?.value} ${n.name?.value}`);
-  for (let i = 0; i < 5; i++) await key("Tab", 9);
+  for (let i = 0; i < 8; i++) await key("Tab", 9);   // the three tabs, four switches, and the first day
   await sleep(200); await shot("8-focus");
   const tabbed = await focus(), ringOn = await js<number>("app.ui.focusedId"), whole = await tree();
   await key("Enter", 13, { text: "\r" }); await sleep(300);
-  check(tabbed === `${ID.day}|switch|true|Mon` && ringOn === ID.day && (await state()).days[0] === 0 && (await focus()) === `${ID.day}|switch|false|Mon`, `Tab reaches the fifth control (${tabbed}), and Enter flips it`);
+  check(tabbed === `${ID.day}|switch|true|Mon` && ringOn === ID.day && (await state()).days[0] === 0 && (await focus()) === `${ID.day}|switch|false|Mon`, `Tab reaches the eighth control (${tabbed}), and Enter flips it`);
   await key("Enter", 13, { text: "\r" }); await js(`app.ui.focusedId = ${ID.about}`); await sleep(300); await key("Enter", 13, { text: "\r" }); await settle(); await shot("8-sheet-by-keyboard");
   const inSheet = await focus(), under = await js<boolean>(`document.querySelector('[data-k="${ID.toggle}"]').inert`), read = await tree();
   await key("Escape", 27); await settle(); await sleep(200);
@@ -301,7 +307,7 @@ try {
   const PW = 390, PH = 844;
   await setViewport(PW, PH, true, 3);
   await page.send("Emulation.setTouchEmulationEnabled", { enabled: true });
-  await navigate(page, pathToFileURL(file).href);
+  await open();
   await started(); await settle();
   await shot("10-phone");
   const touch = (type: string, x: number, y: number): Promise<unknown> => page.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
@@ -466,7 +472,7 @@ try {
 
   // Turned on its side (the cards go two across, as on a tablet), and back.
   await setViewport(PH, PW, true, 3); await settle(); await shot("10-landscape");
-  const beside = (await rect(ID.name))![0]! > (await rect(ID.day))![0]! + 200 && (await rect(ID.name))![1]! < (await rect(ID.day))![1]!;
+  const beside = (await rect(ID.name))![0]! > (await rect(ID.toggle + 3))![0]! + 100 && (await rect(ID.name))![1]! < (await rect(ID.toggle + 3))![1]!;   // the days are below the fold here
   await toTop(); await bring(ID.toggle + 2); await tap(ID.toggle + 2); await settle();
   await setViewport(PW, PH, true, 3); await settle(); await toTop();
   check(beside && (await state()).switches[2] === 1 && (await fits(few(ID.toggle, 3), 40)), "phone: on its side the cards go two across; it still works there and turned back");
@@ -492,7 +498,7 @@ try {
   const clip = { x: 0, y: 70, width: PW, height: 340, scale: 1 };
   const grab = async (): Promise<string> => ((await page.send("Page.captureScreenshot", { format: "png", clip })) as { data: string }).data;
   const alike = (a: string, b: string): boolean => Math.abs(a.length - b.length) < a.length * 0.03;
-  await page.send("Page.enable"); await navigate(page, pathToFileURL(file).href); await settle();
+  await page.send("Page.enable"); await open(); await settle();
   const usual = await grab(), seen = consoleLines.length;
   // A GPU without dual-source blending, as on many phones: the shader draws text its other way.
   const hidden = (await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `{
@@ -502,14 +508,14 @@ try {
       return adapter && { features: new Set([...adapter.features].filter((f) => f !== "dual-source-blending")), requestDevice: (d) => adapter.requestDevice(d) };
     };
   }` })) as { identifier: string };
-  await navigate(page, pathToFileURL(file).href); await settle(); await shot("11-plain-blending");
+  await open(); await settle(); await shot("11-plain-blending");
   const plain = await grab(), said = consoleLines.slice(seen).filter((l) => /^\[(error|warning|exception)\]/.test(l));
   await tap(ID.toggle); await settle();
   check(alike(usual, plain) && said.length === 0 && (await state()).switches[0] === 1, `phone GPUs without dual-source blending draw the same page${said.length ? ":\n  " + said.join("\n  ") : ""}`);
   await page.send("Page.removeScriptToEvaluateOnNewDocument", hidden);
   // The GPU device taken from a running page, as a phone does to one left in the background (here its process is
   // crashed): the page gets a new device and draws again by itself, glyphs and all, and still answers.
-  await navigate(page, pathToFileURL(file).href); await settle();
+  await open(); await settle();
   await page.send("Browser.crashGpuProcess"); await sleep(3000); await settle();
   const back = await grab(); await shot("11-after-gpu-loss");
   await tap(ID.toggle); await settle();
@@ -519,7 +525,7 @@ try {
   //     lost and given back, which is what a phone does to WebGL pages it has put aside.
   const none = (await page.send("Page.addScriptToEvaluateOnNewDocument", { source: NO_WEBGPU })) as { identifier: string };
   const heard = consoleLines.length;
-  await navigate(page, pathToFileURL(file).href); await settle(); await shot("12-webgl2");
+  await open(); await settle(); await shot("12-webgl2");
   const drawn = await grab(), api = await js<string>("app.api"), noise = consoleLines.slice(heard).filter((l) => /^\[(error|warning|exception)\]/.test(l));
   await tap(ID.toggle); await settle(); await swipe(await middle(ID.day + 6), await middle(ID.day + 3)); await settle();
   const touched = await state();
@@ -538,7 +544,7 @@ try {
 
   // 13. The renderer switch: WebGPU to WebGL2 and back on a running page. What is set stays set, the text field
   //     still takes typing, and one canvas is left each time.
-  await navigate(page, pathToFileURL(file).href); await settle();
+  await open(); await settle();
   // Two canvases while one renderer is mounted: the page's, and the lens of its selection. More would be one left behind.
   const now = (): Promise<string> => js<string>("app.api + ' ' + document.querySelectorAll('canvas').length");
   const first = await now(), gpuPicture = await grab();
@@ -552,6 +558,94 @@ try {
   await tap(ID.toggle + 3); await sleep(1200); await settle(); await shot("13-switched-back");
   const third = await now(), backOn = await state();
   check(third === "webgpu 2" && !backOn.webgl2 && backOn.form.name === "Lin" && same(backOn.days, [1, 1, 1, 1, 1, 1, 1]) && alike(gpuPicture, await grab()), `and back to WebGPU, with everything as it was (${third})`);
+  }
+
+  // 14. The other two tabs. The page opens on the API: API.md as the page holds it, drawn, with a search field of
+  //     the page's own and mount()'s find bar on Ctrl/Cmd+F. Then the table. With a mouse first, then as a phone.
+  {
+    const heard = consoleLines.length, docs = async (): Promise<Api> => (await state()).api;
+    const field = (label: string): Promise<{ on: boolean; value: string }> => js(`(() => { const i = document.querySelector('input[aria-label="${label}"]'); return { on: document.activeElement === i, value: i.value }; })()`);
+    await page.send("Emulation.setTouchEmulationEnabled", { enabled: false }); await setViewport(1280, 820); await open(""); await started(); await settle(); await shot("14-api");
+    const whole = await docs(), apiQuads = await js<number>("app.ui.quadCount");
+    check((await state()).tab === 0 && whole.entries > 150 && whole.found === whole.entries && whole.blocks > 400 && apiQuads > 400 && apiQuads < 4000,
+      `the page opens on the API: ${whole.entries} entries in ${whole.blocks} blocks and ${whole.lines} lines, of which ${apiQuads} quads are on screen`);
+    await js(`(self.opened = "", self.open = (url) => { self.opened = url; }, 0)`);
+    const link = ID.link + (await js<number>(`(() => { const md = document.getElementById("api").textContent; return new TextEncoder().encode(md.slice(0, md.indexOf("](README.md)"))).length; })()`));
+    await click(page, ...(await middle(link))); await sleep(200);
+    const opened = await js<string>("self.opened"); await mouse(page, "mouseMoved", 640, 500); await wheel(page, 640, 500, 1200); await sleep(1500); await settle();
+    const down = (await docs()).scroll, restApi = await frames(); await sleep(1000);
+    check(opened === "README.md" && down === 1200 && (await frames()) === restApi, "API: a link in the text opens what it names, the wheel scrolls by the pixel, and then nothing is drawn");
+    // The search field: an <input> of the page pinned over its box, as the form's name is.
+    await click(page, ...(await middle(ID.find))); await sleep(150); await page.send("Input.insertText", { text: "spring" }); await settle(); await shot("14-api-search");
+    const hits = await docs(), asked = await field("Search the API");
+    await click(page, ...(await middle(ID.clear))); await settle();
+    const cleared = await docs(), emptied = await field("Search the API");
+    check(asked.on && asked.value === "spring" && hits.query === "spring" && hits.found > 3 && hits.found < 40 && hits.scroll === 0 && hits.searching, `API: what is typed into the search field leaves the ${hits.found} entries that say it, from the top`);
+    check(cleared.query === "" && cleared.found === whole.entries && emptied.value === "" && emptied.on && (await rect(ID.clear)) === null, "API: its button clears it, and the caret stays in it");
+    // Find. A key event made in the page tells whether mount() took Ctrl+F: it always does, so the browser's bar never opens.
+    const bar = (): Promise<{ open: boolean; on: boolean; says: string }> => js(`(() => { const i = document.querySelector('input[aria-label="Find"]'), b = i.parentElement; return { open: !b.hidden, on: document.activeElement === i, says: b.querySelector("span").textContent }; })()`);
+    const taken = (k = "f"): Promise<boolean> => js(`(() => { const e = new KeyboardEvent("keydown", { key: "${k}", ctrlKey: true, bubbles: true, cancelable: true }); document.activeElement.dispatchEvent(e); return e.defaultPrevented; })()`);
+    const before = await bar(); await key("f", 70, { modifiers: 2 }); await sleep(150);
+    const opening = await bar(); await page.send("Input.insertText", { text: "SCROLLSLOT" }); await settle(); await shot("14-find");
+    const one = await bar(), place = await picked(), at = (await docs()).scroll;
+    await key("Enter", 13); await settle(); const two = await bar(); await key("Enter", 13, { modifiers: 8 }); await settle(); const back = await bar();
+    check(!before.open && opening.open && opening.on && /^1 of \d+$/.test(one.says) && place === "scrollSlot" && at > 1200 && two.says.startsWith("2 of ") && back.says === one.says,
+      `Ctrl+F opens a find bar: "${one.says}" for scrollSlot in either case, the place selected and scrolled to (${at} px down); Enter goes on and Shift+Enter back`);
+    const says: string[] = [];
+    for (const [name, code, modifiers] of [["g", 71, 2], ["G", 71, 10], ["F3", 114, 0], ["F3", 114, 8], ["g", 71, 4]] as const) { await key(name, code, { modifiers }); await settle(); says.push((await bar()).says); }
+    check(same(says, [two.says, one.says, two.says, one.says, two.says]) && (await bar()).on, "find: the browser's keys for the next place and the one before (Ctrl/Cmd+G, F3, with Shift) are the bar's too");
+    await key("Enter", 13, { modifiers: 8 }); await settle();
+    const held = (await taken()) && (await js<boolean>(`(() => { const i = document.activeElement; return i.ariaLabel === "Find" && i.selectionStart === 0 && i.selectionEnd === 10; })()`)) && (await bar()).open;
+    await page.send("Input.insertText", { text: "zzz" }); await sleep(150); const none = await bar(), retyped = (await field("Find")).value; await key("Escape", 27); await sleep(150);
+    const shut = await bar(), kept = await picked(), again = await taken(); await sleep(150); const reopened = await bar(); await key("Escape", 27); await settle();
+    check(held && retyped === "zzz" && none.says === "Not found" && !shut.open && !shut.on && kept === "scrollSlot" && again && reopened.open && reopened.on,
+      "find: the same keys pressed in the bar stay with it, never the browser's own, and select what was typed; Escape shuts it and leaves the place selected");
+    // The table.
+    await click(page, ...(await middle(ID.tab + 1))); await settle(); await shot("14-table");
+    const rowQuads = await js<number>("app.ui.quadCount"), address = await js<string>("location.hash");
+    await click(page, ...(await middle(ID.head + 4))); await settle(); const cheap = (await state()).table;
+    await click(page, ...(await middle(ID.head + 4))); await settle(); const dear = (await state()).table;
+    await wheel(page, 640, 500, 1000); await settle(); await click(page, ...(await middle(ID.row + 3))); await sleep(1500); await settle(); await shot("14-table-sorted");
+    const chosen = (await state()).table, restTable = await frames(); await sleep(1000);
+    check((await state()).tab === 1 && address === "#table" && rowQuads < 1500 && cheap.by === 4 && cheap.rising && cheap.cents < 520 && !dear.rising && dear.cents > 240_000 && chosen.scroll === 1000 && chosen.chosen >= 0 && (await frames()) === restTable,
+      `the table: ${rowQuads} quads for 100,000 rows; a heading sorts by its column and then the other way (${cheap.cents}, then ${dear.cents} cents first), the wheel scrolls, a click chooses a row, and then nothing is drawn`);
+    await open("#table"); await started(); await settle();
+    check((await state()).tab === 1, "the address names the tab: a reload, or a link, opens the same one");
+    // The cursor says what a press would do, which mount() has from ui.cursor: over the canvas, and over what it
+    // puts on top of it. `over` is the cursor of the topmost element where the mouse was moved to.
+    const over = async (x: number, y: number, held = 0): Promise<string> => { await mouse(page, "mouseMoved", x, y, held); await sleep(100); return js(`getComputedStyle(document.elementFromPoint(${x}, ${y})).cursor`); };
+    await open(); await started(); await settle();
+    const [sx, sy] = await middle(ID.song + 1), [nx, ny] = await middle(ID.name), atRest = [await over(900, 60), await over(200, 36), await over(...(await middle(ID.tab))), await over(...(await middle(ID.toggle))), await over(sx, sy), await over(nx, ny)];
+    await mouse(page, "mouseMoved", sx, sy); await mouse(page, "mousePressed", sx, sy); const lifted = await over(sx, sy + 30, 1); await mouse(page, "mouseReleased", sx, sy + 30); await sleep(600); await settle();
+    await mouse(page, "mouseMoved", 130, 36); await mouse(page, "mousePressed", 130, 36); await mouse(page, "mouseMoved", 260, 36, 1); const selecting = await over(900, 60, 1); await mouse(page, "mouseReleased", 900, 60); await click(page, 900, 60); await settle();
+    await key("f", 70, { modifiers: 2 }); await sleep(150);
+    const next = await js<[number, number]>(`(() => { const r = document.querySelector('button[aria-label="Next"]').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`), onBar = [await over(...next), await over(...(await middle(ID.tab)))]; await key("Escape", 27); await settle();
+    // The demo says "default" for its sheet and the scrim behind it (ui.cursor, set in draw), until the sheet is dragged.
+    await click(page, ...(await middle(ID.about))); await sleep(900); await settle();
+    const [hx, hy] = await middle(ID.sheet), onSheet = [await over(hx - 100, hy - 20), await over(60, 200), await over(...(await middle(ID.done)))];
+    await mouse(page, "mousePressed", hx - 100, hy - 20); onSheet.push(await over(hx - 100, hy, 1)); await mouse(page, "mouseReleased", hx - 100, hy); await sleep(600); await settle();
+    check(same(atRest, ["default", "text", "pointer", "pointer", "grab", "text"]) && lifted === "grabbing" && selecting === "text" && same(onBar, ["pointer", "pointer"]) && same(onSheet, ["default", "default", "pointer", "grabbing"]),
+      `the cursor: an arrow over nothing, an I-beam over text and a text field, a hand over a tab and a switch (and the find bar's buttons), an open hand over what can be dragged and a closed one while it is, and what draw says where it says so (${[...atRest, lifted, selecting, ...onBar, ...onSheet].join(" ")})`);
+    // mount()'s `find: false` (the demo passes it for ?nofind) leaves the keys alone, for the browser and the page.
+    await open("#api", "&nofind"); await started(); await settle(); await key("f", 70, { modifiers: 2 }); await key("g", 71, { modifiers: 2 }); await key("F3", 114); await sleep(150);
+    const left = [await taken(), await taken("g"), await taken("F3"), (await bar()).open, (await picked()) !== ""];
+    check(same(left, [false, false, false, false, false]), "find: with `find: false` Ctrl/Cmd+F, Ctrl/Cmd+G and F3 are left to the browser and the page, and no bar opens");
+    // As a phone: fingers and the keyboard's text.
+    await setViewport(PW, PH, true, 3); await page.send("Emulation.setTouchEmulationEnabled", { enabled: true }); await open(""); await started(); await settle(); await shot("14-phone-api");
+    const narrow = await docs(); await tap(ID.find); await sleep(250);
+    const caret = await field("Search the API"); await page.send("Input.insertText", { text: "arena" }); await settle(); await shot("14-phone-search");
+    const some = await docs(), typed = await field("Search the API"); await tap(ID.clear); await settle();
+    const wiped = await docs(), still = await field("Search the API");
+    check(narrow.lines > whole.lines && caret.on && typed.value === "arena" && some.query === "arena" && some.found > 0 && some.found < whole.entries && wiped.found === whole.entries && still.on && still.value === "",
+      `phone: the API is wrapped to the screen (${narrow.lines} lines); a tap puts the caret in the search field, what is typed there searches (${some.found} entries say arena), and its button clears it and keeps the keyboard`);
+    await swipe([PW / 2, 600], [PW / 2, 300], 0, 120); await settle(); const swiped = (await docs()).scroll;
+    await tap(ID.tab + 1); await settle(); await shot("14-phone-table");
+    const columns = (await Promise.all([0, 1, 2, 3, 4, 5].map((c) => rect(ID.head + c)))).map((r) => !!r); await tap(ID.head + 4); await settle(); const byTotal = (await state()).table;
+    await swipe([PW / 2, 600], [PW / 2, 300], 0, 120); await settle();
+    check(swiped > 100 && same(columns, [false, true, false, false, true, true]) && byTotal.by === 4 && (await state()).table.scroll > 100 && (await fits([ID.tab, ID.tab + 1, ID.tab + 2], 40)),
+      `phone: a finger scrolls the API (${swiped} px) and the table, which keeps the three columns that fit; a tap on a heading sorts`);
+    const noise = consoleLines.slice(heard).filter((l) => /^\[(error|warning|exception)\]/.test(l));
+    check(noise.length === 0, `the API and the table: no console errors or warnings${noise.length ? `: ${noise.join(" | ")}` : ""}`);
   }
 } catch (e) {
   console.error(`FAIL ${(e as Error).message}`); failed++;

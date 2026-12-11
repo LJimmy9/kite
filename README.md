@@ -12,9 +12,12 @@ of yours. In steady state the garbage collector has nothing to collect, so frame
 - **WebGPU, with a WebGL2 fallback.** `mount` draws with WebGPU where the browser has it and with WebGL2 where it
   doesn't: the same quads, the same shader and the same picture, with nothing to configure.
 - **No runtime dependencies.**
-- **[`demo.html`](demo.html)**: the whole library and five small UIs in one standalone file of about 80 kB.
+- **[`demo.html`](demo.html)**: the whole library, its API reference drawn with it, a table of 100,000 rows and
+  five small UIs in one standalone file of about 165 kB (64 kB gzipped).
   **[Try it live](https://ljimmy9.github.io/kite/)** on a desktop or a phone; a switch in it changes between
   WebGPU and WebGL2 while it runs.
+- **[`API.md`](API.md)**: everything the two packages export, each with its signature, written from the doc
+  comments in the source by `npm run api`.
 
 Zero Node/OS imports in `packages/mem/src/` — runs identically in Node 24+, browsers, and Web Workers.
 `packages/mem` and `packages/gpu` have **zero dependencies on each other** and interoperate via two structural UTF-8 types that both declare:
@@ -25,8 +28,8 @@ The Ui never takes JS strings: make text with `labels()`, `staticBytes()` or `fm
 
 - **`packages/mem`** (`@kite/mem`): Standalone allocation-free memory & data primitives (`Arena`, `History`, `defineStruct`, `defineTable` (with `.pool()` for rows added and removed at runtime, and `.list()` for rows used like an array of objects), `FixedString`, `FrameTextWriter`, `TextHeap`, `IndexList`, `NumList`, `ByteRing`, `sortU32`, `sortByKey`, `staticBytes`, `labels`, `decodeUtf8`, `encodeUtf8Into`, `fmt`). Each package's `scripts/test-alloc.ts` verifies zero steady-state allocation with V8.
 - **`packages/gpu`** (`@kite/gpu`): Standalone allocation-free immediate-mode UI for WebGPU, with a WebGL2 fallback (`Ui`, `style`, `styles`, `createRenderer`, `mount`, `FIT`/`GROW`/`START`/`CENTER`/`END`/`STRETCH`/`BETWEEN`/`DISABLED`/`SELECTED`/`AUTO`) — flat typed style bank, 2-pass flex layout, direct UTF-8 4-phase ClearType glyph emission, shadows and gradients, springs and layout animation without animation state ([Motion](#motion)), 1 instanced draw call when dirty, `0` frames/sec when idle. `Ui.frame()` throws if a draw leaves a `row()`/`col()` open or calls `end()` too often.
-- **`demo/`** and **`demo.html`**: five small UIs on one canvas (switches and checkboxes that set in one sweep, a form with a text field, a select, a slider and radios, a drag-to-reorder list, an animated chart, confetti, toasts and a bottom sheet) in about 470 lines, `demo/demo.ts`, laid out for a desktop window and for a phone. `npm run demo` packs it with the library into the one standalone file `demo.html`: open it in any current browser. Its fourth switch changes renderer, WebGPU or WebGL2, on the running page. Its source is the page's source.
-- **`scripts/`**: `build-demo.ts`; `check-demo.ts` drives `demo.html` in headless Chrome over the DevTools Protocol (frames, idle, input, allocations); `heap-profile.ts` finds what allocates in a Node process through the inspector; `metrics.ts` counts lines and branches; `cdp.ts` is the dependency-free protocol client they share.
+- **`demo/`** and **`demo.html`**: three tabs on one canvas, in about 710 lines, `demo/demo.ts`, laid out for a desktop window and for a phone. **API** is [`API.md`](API.md) as the page holds it, drawn as markdown (headings, paragraphs with `code` and links, fenced code in colours) with a search field that leaves the entries that say a word; all of it is selected, copied and found (Ctrl/Cmd+F) as one text. **Table** is 100,000 orders in typed-array columns, sorted by a click on a heading (`sortByKey()`), of which a frame draws the rows in view. **Widgets** is five small UIs (switches and checkboxes that set in one sweep, a form with a text field, a select, a slider and radios, a drag-to-reorder list, an animated chart, confetti, toasts and a bottom sheet). The address names the tab (`#api`, `#table`, `#widgets`). `npm run demo` packs it with the library into the one standalone file `demo.html`: open it in any current browser. Its fourth switch changes renderer, WebGPU or WebGL2, on the running page. Its source is the page's source.
+- **`scripts/`**: `build-demo.ts`; `build-api.ts` writes `API.md` from the exported declarations and their doc comments, with the TypeScript compiler; `check-demo.ts` drives `demo.html` in headless Chrome over the DevTools Protocol (frames, idle, input, allocations); `heap-profile.ts` finds what allocates in a Node process through the inspector; `metrics.ts` counts lines and branches; `cdp.ts` is the dependency-free protocol client they share.
 
 ## Examples
 
@@ -262,6 +265,27 @@ sheet's scrim). `ui.selectedText()` is the string a Copy button of your own pass
 (pressing a button keeps the selection), `ui.selectAll()` and `ui.deselect()` do what they say, and the
 `selection` option is the highlight's colour and the handles'.
 
+**The cursor.** mount() keeps the mouse's cursor saying what a press there would do: a hand over what can be
+pressed, an open hand over what `ui.drag()` made draggable and a closed one while it is dragged, an I-beam over
+text that can be selected (for as long as a drag selects, too) and over a text field pinned to a node, an arrow
+elsewhere and over a `DISABLED` button. `ui.cursor` is that, as CSS, for a canvas you drive yourself; set it in
+draw to say otherwise for the frame: `if (ui.hoveredId === id) ui.cursor = "ew-resize"`.
+
+**Finding text.** A browser's find bar searches the page, and a canvas has no text in the page for it to show a
+place in or scroll to. So mount() takes Ctrl/Cmd+F and opens a find bar of its own: what is typed is looked for in
+the text that can be selected and in buttons' labels, in either case, and across texts that read as one line; the
+place becomes the selection and whatever scrolls itself around it brings it to the middle. Enter goes to the next
+place and Shift+Enter back, round the ends; Escape shuts the bar and leaves the place selected. The keys are
+mount()'s every time, wherever on the page the keyboard is, so that the browser's own bar never opens:
+Ctrl/Cmd+F pressed again in the bar selects what was typed, and the browser's keys for the next place and the
+one before (Ctrl/Cmd+G and F3, with Shift) do that here. Where that is not wanted (a page with text of its own
+around the canvas, which only the browser's bar can search, or a search field of yours on those keys), mount()'s
+`find: false` leaves them alone, as the demo does with `?nofind` in its address. `ui.find(text, step)` is what
+the bar calls, for a bar of your own. It reads what the last frame drew: in a list that draws only the rows in
+view, those rows (the place is kept when the list scrolls to it, and the count is of what is drawn), so a search
+through all the data is yours. Not there: a phone has no key for it, and its browser's "Find in page" sees only
+the mirror below.
+
 **Keyboard and screen readers.** A canvas has neither, so mount() keeps a mirror of each frame in the page, right
 after the canvas: an invisible `<button>` over every node that can be pressed and a `<span>` over every text
 outside one, in draw order, brought up to date a tenth of a second after the frames. Tab and Shift+Tab walk the
@@ -472,10 +496,11 @@ Requires Node 24+:
 npm install
 npm run typecheck   # strict tsc --noEmit across the packages, the demo and the scripts (no enums or parameter properties)
 npm run test:alloc  # correctness and V8 zero-allocation checks: every package, then the demo
-npm run demo        # build demo.html: the library and demo/demo.ts in one standalone file
+npm run api         # write API.md from the exported declarations and their doc comments
+npm run demo        # the same, then build demo.html: the library, demo/demo.ts and API.md in one standalone file
 npm run demo:check  # drive demo.html in headless Chrome: animations, idle, drags, sweeps, frame cost, allocations,
                     # text selection, the Tab key and the accessibility tree, then the same page as a 390 × 844
-                    # phone with touch only
+                    # phone with touch only; the API's search field and the find bar, the table
 npm run metrics     # lines of code and cyclomatic complexity per package (--json, --diff before.json)
 node scripts/heap-profile.ts packages/gpu/scripts/bench-motion.ts   # what allocates, by function (Node inspector)
 ```

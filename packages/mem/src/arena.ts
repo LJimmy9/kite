@@ -56,7 +56,12 @@ function bulkHistory(buffer: ArrayBuffer, byteLength: number, capacity: number):
   };
 }
 
+/**
+ * One fixed-size ArrayBuffer that every typed view, string and table is carved out of at startup. After seal()
+ * nothing more can be allocated, so the whole state is one block of bytes to save, load, hand to a Worker or undo.
+ */
 export class Arena {
+  /** The whole buffer, and the same bytes as a Uint8Array. */
   declare readonly buffer: ArrayBuffer;
   declare readonly bytes: Uint8Array;
   private declare used: number;

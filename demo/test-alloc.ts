@@ -4,15 +4,17 @@
 // Node cannot see everything: its V8 keeps 32-bit small integers where Chrome's keeps 31, so a colour boxed in
 // Chrome passes here. `npm run demo:check` measures the same thing in Chrome.
 import * as assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { PerformanceObserver } from "node:perf_hooks";
 import * as v8 from "node:v8";
 import { Ui } from "@kite/gpu";
-import { FONTS, ID, draw, peek, rename } from "./demo.ts";
+import { FONTS, ID, draw, load, peek, rename, search } from "./demo.ts";
 
 const gc = (globalThis as { gc?: () => void }).gc;
 if (!gc) { console.error("ERROR: run with --expose-gc"); process.exit(1); }
 
-const W = 1280, H = 820, ui = new Ui({ fonts: FONTS, maxNodes: 2048, maxQuads: 8192 }), box = new Float32Array(4);
+const W = 1280, H = 820, ui = new Ui({ fonts: FONTS, maxNodes: 8192, maxQuads: 8192 }), box = new Float32Array(4);
 let now = 1000;
 const frame = (): number => ui.frame(W, H, 2, draw, (now += 16));
 const frames = (n: number): void => { for (let i = 0; i < n; i++) frame(); };
@@ -35,8 +37,61 @@ function sweep(from: number, to: number): void {
   ui.pointer(x1, y1, false); frame(); ui.pointer(-1, -1, false); frame();
 }
 
-// 1. The cards fade in, one after the other, and then the page is at rest.
-frame();
+// 0. The page opens on the API: API.md, wrapped to the window, of which a frame draws what is in view.
+const md = readFileSync(join(import.meta.dirname, "../API.md"), "utf8"), byteOf = (text: string): number => Buffer.byteLength(md.slice(0, md.indexOf(text)));
+load(md); frame(); settle();
+const whole = peek().api, wideQuads = ui.quadCount;
+assert.equal(peek().tab, 0); assert.ok(whole.entries > 150 && whole.found === whole.entries, `${whole.entries} entries, all shown`);
+assert.ok(whole.blocks > 400 && whole.lines > whole.blocks, `${whole.blocks} blocks in ${whole.lines} lines`);
+assert.ok(wideQuads > 400 && wideQuads < 3000 && ui.hitCount < 20, `what is in the window is all that reaches the GPU: ${wideQuads} quads`);
+// What is selected comes out as it was written: the pieces of a line (text, `code`, a link) with nothing between them,
+// a wrapped paragraph as one line, the lines of a fence as lines. All of it is selected, to the last line, not a windowful.
+ui.selectAll(); frame();
+const copied = ui.selectedText(); ui.deselect(); frame();
+assert.ok(copied.length > md.length * 0.8 && copied.endsWith(md.trimEnd().split("\n").at(-2)!), `Select all takes the whole reference: ${copied.length} characters`);
+assert.ok(copied.includes("Everything @kite/gpu and @kite/mem export, written from the doc comments in the source by npm run api. The README has the tour"), "a paragraph is copied as one line, without its markdown");
+assert.ok(copied.includes("\nfunction mount(canvas: HTMLCanvasElement, opts: MountOptions): Promise<MountedApp>\n"), "and a line of code as a line");
+// A link is pressed as one node however it is wrapped; the wheel scrolls by the pixel and stops at the end.
+tap(ID.link + byteOf("](README.md)")); assert.equal(peek().api.followed, "README.md", "the link is followed");
+ui.pointer(-1, -1, false); ui.wheel(640, 500, 3000); frame(); assert.equal(peek().api.scroll, 3000);
+assert.ok(Math.abs(ui.quadCount - wideQuads) < 1500, "further down, a windowful again");
+ui.wheel(640, 500, 1e7); frame(); frame();
+const end = peek().api.scroll;
+assert.ok(end > 15_000 && end < 1e6 && ui.quadCount > 100, `the end is ${end} px down`);
+// Find (Ctrl/Cmd+F in a browser) goes through all of it: a place becomes the selection and is scrolled to, also one
+// that is in several pieces of a line of code.
+ui.deselect(); frame();
+const places = ui.find("SCROLLSLOT"); frame(); frame();
+assert.ok(places > 3 && ui.selectedText() === "scrollSlot" && peek().api.scroll > 0 && peek().api.scroll < end, `scrollSlot is said in ${places} places; the first is ${peek().api.scroll} px down`);
+assert.ok(ui.find("spring(key: number", 1) > 0 && ui.selectedText() === "spring(key: number", "a place in several pieces"); ui.deselect(); frame();
+// A narrower window wraps it again, into more lines; a search shows the entries that say the word, under their headings.
+ui.frame(390, H, 2, draw, (now += 16)); assert.ok(peek().api.lines > whole.lines * 1.3, `390 px wide: ${peek().api.lines} lines`);
+search("SPRING"); frame();
+const hits = peek().api;
+assert.ok(hits.found > 3 && hits.found < 30 && hits.blocks < 100 && hits.scroll === 0, `"spring" is in ${hits.found} entries`);
+assert.ok(rect(ID.clear), "and there is a button to clear it");
+ui.selectAll(); frame(); assert.ok(/kite API\n@kite\/gpu\n[\s\S]*\nUi\n[\s\S]*\nspring\nspring\(key: number/.test(ui.selectedText()), "the entry named spring, under the headings it belongs to"); ui.deselect();
+search("no such thing"); frame(); assert.deepEqual([peek().api.found, peek().api.blocks], [0, 0]); assert.ok(ui.quadCount < 200, "nothing says that");
+tap(ID.find); assert.equal(peek().api.searching, true, "a press on the field asks for the keyboard");
+search(""); frame(); assert.equal(peek().api.blocks, whole.blocks);
+console.log(`PASS demo API: ${whole.entries} entries in ${whole.blocks} blocks and ${whole.lines} lines (${peek().api.lines} at 390 px), ${wideQuads} quads a frame, copy, link, scroll to ${end} px, find (${places} places), search`);
+
+// 0b. The table: 100,000 rows, of which a frame draws a windowful; a heading sorts by its column, and again the other way.
+tap(ID.tab + 1); settle();
+const rows = ui.quadCount;
+assert.equal(peek().tab, 1); assert.ok(rect(ID.row) && rect(ID.row + 10) && rows < 1500, `${rows} quads for 100,000 rows`);
+assert.deepEqual([peek().table.by, peek().table.first], [0, 0], "in the order they came");
+tap(ID.head + 4); assert.deepEqual([peek().table.by, peek().table.rising], [4, true]); assert.ok(peek().table.cents < 520, `the cheapest first: ${peek().table.cents} cents`);
+tap(ID.head + 4); assert.equal(peek().table.rising, false); assert.ok(peek().table.cents > 240_000, `then the dearest: ${peek().table.cents} cents`);
+tap(ID.head + 1); assert.deepEqual([peek().table.by, peek().table.rising], [1, true], "another column starts from its least");
+tap(ID.row + 3); assert.ok(peek().table.chosen >= 0, "a row is chosen by a click");
+ui.pointer(-1, -1, false); ui.wheel(640, 500, 1e7); frame(); frame();
+assert.ok(peek().table.scroll > 4_300_000 && rect(ID.row + 5) && Math.abs(ui.quadCount - rows) < 300, `the last rows are ${peek().table.scroll} px down`);
+ui.wheel(640, 500, -1e7); frame();
+console.log(`PASS demo table: ${rows} quads a frame, sorted by total both ways and by name, a row chosen, scrolled to the end`);
+
+// 1. The widgets: the cards fade in, one after the other, and then the page is at rest.
+tap(ID.tab + 2);
 const entrance = settle(), restQuads = ui.quadCount;
 assert.ok(entrance > 20 && entrance < 120, `the entrance takes ${entrance} frames`);
 assert.equal(ui.animating, false);
@@ -124,10 +179,11 @@ ui.pointer(-1, -1, false); settle(); frames(200); settle();
 console.log("PASS demo form: empty submit shakes, select menu, slider click and drag, radios, checkbox, submit");
 
 // 7. Steady state: bursts, year changes, switches and toasts going all at once; a narrow window too.
-let tick = 0, width = W;
+let tick = 0, width = W, scrolling = false;
 const busy = (n: number): void => {
   for (let i = 0; i < n; i++) {
     tick++;
+    if (scrolling) { ui.wheel(200, 500, tick % 600 < 300 ? 47 : -47); ui.frame(width, H, 2, draw, (now += 16)); continue; }   // the API or the table, wheeled down and back up
     if (tick % 40 === 0) tap(ID.stage, (tick % 7) * 9 - 30);
     if (tick % 90 === 0) tap(ID.seg + ((tick / 90) % 3));
     if (tick % 130 === 0) tap(ID.toggle + 2);
@@ -163,5 +219,13 @@ if (!process.execArgv.some((arg) => arg.startsWith("--inspect"))) {
   await measure("demo, everything moving (390 wide) ", 20_000);
   width = 820;
   await measure("demo, everything moving (820 wide) ", 20_000);
+  scrolling = true; width = W; ui.pointer(-1, -1, false); tap(ID.tab + 1);
+  await measure("demo, the table scrolling (1280 wide)", 20_000);
+  // Fewer frames of the API, which draws every line of it: 8 s after a collection V8 starts to mark on its own,
+  // whatever was allocated, and that counts as one.
+  tap(ID.tab);
+  await measure("demo, the API scrolling (1280 wide)  ", 8_000);
+  width = 390; ui.frame(width, H, 2, draw, (now += 16)); tap(ID.tab);
+  await measure("demo, the API scrolling (390 wide)   ", 8_000);
   console.log("PASS demo steady state: no garbage collections, no allocation per frame");
 } else setInterval(() => {}, 1000);   // stay alive for the inspector

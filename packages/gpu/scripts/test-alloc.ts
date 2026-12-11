@@ -950,13 +950,16 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   };
   const frame = (): number => { dragState = []; u.frame(800, 600, 1, drawDrag); return dragState[0]!; };
   frame(); const [gx, gy] = box(60), [hx2] = box(61);
-  u.pointer(gx! + 5, gy! + 5, true); assert.equal(frame(), 0, "pressed, not yet dragged");
+  u.pointer(gx! + 5, gy! + 5, false); frame(); assert.equal(u.cursor, "grab", "the cursor over what can be dragged is an open hand");
+  u.pointer(gx! + 5, gy! + 5, true); assert.equal(frame(), 0, "pressed, not yet dragged"); assert.equal(u.cursor, "grab");
   assert.equal(u.pointer(gx! + 7, gy! + 5, true), false, "inside the slop nothing changes");
   assert.equal(u.pointer(gx! + 25, gy! + 9, true), true, "past it every move redraws"); assert.equal(frame(), 1); assert.deepEqual(moved, [20, 4]);
-  assert.equal(u.pointer(hx2! + 5, gy! + 5, true), true); frame(); assert.equal(u.hoveredId, 60, "the dragged node stays hovered over others");
-  assert.equal(u.pointer(hx2! + 5, gy! + 5, false), true); frame();
+  assert.equal(u.pointer(hx2! + 5, gy! + 5, true), true); frame(); assert.equal(u.hoveredId, 60, "the dragged node stays hovered over others"); assert.equal(u.cursor, "grabbing", "and a closed one while it is");
+  assert.equal(u.pointer(hx2! + 5, gy! + 5, false), true); frame(); assert.equal(u.cursor, "pointer", "let go over a node that is pressed, not dragged: a pointing one");
   assert.deepEqual(dragState, [2, 0], "the drop is reported once, and draw runs again"); assert.equal(clicks, 0, "a drag never clicks");
   assert.deepEqual(moved, [hx2! - gx!, 0], "dragX/dragY still say where on the drop frame"); frame(); assert.equal(u.dragX, 0, "and not after");
+  // Draw can say otherwise, for the frame it says it in.
+  u.frame(800, 600, 1, (ui) => { drawDrag(ui); if (ui.hoveredId === 61) ui.cursor = "not-allowed"; }); assert.equal(u.cursor, "not-allowed"); frame(); assert.equal(u.cursor, "pointer");
   u.pointer(gx! + 5, gy! + 5, true); u.pointer(gx! + 5, gy! + 5, false); frame(); assert.equal(clicks, 1, "a press without movement clicks");
   u.pointer(hx2! + 5, gy! + 5, true); u.pointer(hx2! + 30, gy! + 5, true); u.pointer(hx2! + 30, gy! + 5, false); frame();
   assert.equal(clicks, 11, "a node that isn't draggable clicks even if the pointer moved inside it");
@@ -1168,7 +1171,13 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   assert.equal(inner.lf(true), true); assert.equal(u.selectedText(), "brave"); frame(); assert.equal(inner.h(), false); assert.equal(u.selectedText(), "brave", "the finger still, the word stays");
   u.pointer(111, 15, true); u.pointer(-1, -1, false);
   assert.equal(u.selectedText(), "brave world", "and moving on extends it");
-  u.pointer(47, 15, false); assert.equal(inner.ot(), true, "the pointer is over text"); u.pointer(300, 300, false); assert.equal(inner.ot(), false);
+  u.pointer(47, 15, false); assert.equal(u.cursor, "text", "the pointer is over text"); u.pointer(300, 300, false); assert.equal(u.cursor, "default");
+  // The cursor stays an I-beam for as long as a drag selects, also off the text; over a row that takes clicks it is a hand.
+  const before = u.selectedText(); u.pointer(47, 15, true); u.pointer(75, 15, true); u.pointer(300, 300, true); assert.equal(u.cursor, "text"); u.pointer(75, 15, true); u.pointer(75, 15, false); frame();
+  // Up to 3 px above or below a text is on it, so the gap between two lines is: the I-beam stays there, and a drag from there selects.
+  u.pointer(47, 8, false); assert.equal(u.cursor, "text"); u.pointer(47, 5, false); assert.equal(u.cursor, "default"); u.pointer(47, 25, false); assert.equal(u.cursor, "text", "between two lines 4 px apart");
+  u.pointer(47, 24, true); u.pointer(77, 24, true); u.pointer(77, 24, false); frame(); assert.equal(u.selectedText(), "brave", "from the nearer of the two");
+  u.pointer(20, 70, false); frame(); assert.deepEqual([u.hoveredId, u.cursor], [5, "pointer"]); click(47, 15); u.pointer(47, 15, true); u.pointer(111, 15, true); u.pointer(-1, -1, false); frame(); assert.equal(u.selectedText(), before);
   // Under a finger (th) the selection has a handle at each end: a stem and a knob, above "b" and below "d".
   const B = inner.B, bare = frame(); inner.th = 1; const withHandles = frame(), hq = new Float32Array(inner.quadBuffer, 0, withHandles * QUAD_FLOATS);
   assert.equal(withHandles, bare + 4, "two quads each, drawn last"); assert.deepEqual([...B.subarray(22, 28)], [46, 10, 13, 112, 10, 13]);
@@ -1188,7 +1197,7 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   // Text under something drawn later that takes presses (a sheet's scrim) is not selected through it: not by a drag
   // that begins on it, nor by one that reaches it from the text below, and the pointer is not over text there.
   u.deselect(); scrim = true; frame(); drag(47, 15, 111, 15); assert.equal(u.hasSelection, false, "a drag on what covers text selects none of it");
-  u.pointer(47, 15, false); assert.equal(inner.ot(), false); drag(119, 50, 47, 15); assert.equal(u.selectedText(), "Lon", "nor does one that comes from below");
+  u.pointer(47, 15, false); assert.notEqual(u.cursor, "text"); drag(119, 50, 47, 15); assert.equal(u.selectedText(), "Lon", "nor does one that comes from below");
   scrim = false; frame(); drag(47, 15, 111, 15);
   // Fixed-width text half scrolled out of a clip is still drawn (its width used to be left unset, and it was culled).
   const S_VIEW = style({ w: 100, h: 20, clip: true }), S_WORD = style({ w: 60 }), T_WORD = utf8("abcdefghij");
@@ -1202,6 +1211,57 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   u.frame(800, 600, 1, (ui) => { ui.text(T_SYM); });
   assert.deepEqual([1, 6, 11, 15, 17, 23, 26, 30, 33].map(wordAt), ["20", "so", "it’s", "a", "b", "café", "東京", "大阪", "ok"]);
   console.log("PASS @kite/gpu selectable text: drag, words, Shift, select all, what deselects, clickable rows, select: false, a finger's handles");
+  // find(): the next place the text says a word becomes the selection and is scrolled to. Lines are 13 px tall in
+  // a box of 100: two at the top, 40 that say nothing, a row of two texts at y 546, 40 more, and a last line at 1079.
+  {
+  const u = new Ui({ fonts: [{ family: "sans-serif", size: 10 }], rootStyle: style() }), inner = u[UI_INTERNAL], slot = new Uint32Array(1);
+  const S = styles({ view: { w: 300, h: 100, clip: true }, btn: { w: 80, h: 20 } });
+  const T = ["hello brave world ", "second Line", "Größe: 12 €, ", "größer", "the end of the line", "· · ·"].map(utf8);
+  const drawFind = (ui: Ui): void => {
+    ui.col(S.view); ui.scrollSlot(slot);
+    ui.text(T[0]!); ui.text(T[1]!);
+    for (let i = 0; i < 40; i++) ui.text(T[5]!);
+    ui.row(); ui.text(T[2]!); ui.text(T[3]!); ui.end();
+    for (let i = 0; i < 40; i++) ui.text(T[5]!);
+    ui.text(T[4]!); ui.button(6, T[1]!, S.btn);
+    ui.end();
+  };
+  const frames = (): void => { for (let i = 0; i < 3; i++) u.frame(800, 600, 1, drawFind); };
+  const found = (text: string, step?: number): [number, number, string, number] => { const n = u.find(text, step); frames(); return [n, n && inner.B[31]!, u.selectedText(), slot[0]!]; };
+  frames();
+  assert.deepEqual(found("LINE"), [3, 1, "Line", 0], "in either case, the first place from the top; it shows, so nothing scrolls");
+  assert.deepEqual(found("line", 1), [3, 2, "line", 1012], "on to the next: the last line, as near the middle as the end allows");
+  assert.deepEqual(found("line", 1), [3, 3, "Line", 1012], "then a button's label, which is the selection for as long as find() made it");
+  assert.deepEqual(found("line", 1), [3, 1, "Line", 0], "and round to the first");
+  assert.deepEqual(found("line", -1), [3, 3, "Line", 1012], "back from the first is the last");
+  assert.deepEqual(found("größe"), [2, 1, "Größe", 502], "from the top again once nothing later says it; brought to the middle of the box");
+  assert.deepEqual(found("größe", 1).slice(0, 3), [2, 2, "größe"], "a text beside it on the line");
+  assert.deepEqual(found("12 €").slice(0, 3), [1, 1, "12 €"], "bytes are counted, not characters");
+  assert.deepEqual(found("€, GRÖ").slice(0, 3), [1, 1, "€, grö"], "across two texts that read as one");
+  assert.deepEqual(found("world SECOND").slice(0, 3), [1, 1, "world second"], "and across a line that ends in a space");
+  u.deselect(); frames(); found("line", -1);
+  assert.deepEqual(["lin", "line", "l"].map((typed) => found(typed).slice(1, 3)), [[3, "Lin"], [3, "Line"], [6, "L"]], "as the word is typed, it stays where it is while that place still says it");
+  assert.deepEqual([found("second", 1).slice(0, 3), found("second", 1).slice(0, 3)], [[2, 1, "second"], [2, 2, "second"]]);
+  assert.deepEqual([u.find("xyz"), u.find(""), u.selectedText()], [0, 0, "second"], "nothing says it: the selection stays");
+  found("the end"); u.pointer(9, 47, true, true); u.pointer(9, 47, false); frames(); assert.ok(u.hasSelection && u.selectedText().includes("·"), "Shift and a click two lines up extend what it selected, as they do any selection");
+  u.selectAll(); frames(); assert.ok(!u.selectedText().endsWith("Line"), "what is selected otherwise leaves a button's label out, as before");
+  // A list that draws only the rows in its window, each from its own bytes: scrolled to, a place is in other nodes.
+  const ROWS = Array.from({ length: 60 }, (_, i) => utf8("row " + i)), win = new Uint32Array(1), BAR = style({ w: 10 });
+  const drawRows = (ui: Ui): void => {
+    const first = (win[0]! / 13) | 0;
+    ui.col(S.view); ui.scrollSlot(win); ui.bar(0, first * 13, BAR);
+    for (let i = first; i < first + 9; i++) ui.text(ROWS[i]!);
+    ui.bar(0, (60 - first - 9) * 13, BAR); ui.end();
+  };
+  const rows = (): void => { for (let i = 0; i < 4; i++) u.frame(800, 600, 1, drawRows); };
+  u.deselect(); rows();
+  assert.equal(u.find("ROW 8"), 1); rows(); assert.deepEqual([u.selectedText(), win[0]], ["row 8", 60], "the ninth row, below the box, comes to its middle and is still what is selected");
+  assert.equal(u.find("row 1", 1), 3); rows(); assert.deepEqual([u.selectedText(), win[0]], ["row 1", 60], "on to row 10, of the rows 4 to 12 it now draws: that one shows, so nothing moves");
+  assert.equal(u.find("OW 12", 1), 1); rows(); assert.deepEqual([u.selectedText(), win[0]], ["ow 12", 112], "and so on down the list");
+  // What it selected is let go when a frame draws something else there: the next search starts from the top.
+  frames(); assert.equal(u.hasSelection, false, "another page in its place"); assert.deepEqual(found("e").slice(1, 3), [1, "e"]);
+  console.log("PASS @kite/gpu find: either case, next, previous, round the ends, across texts and lines, as typed, scrolled to the middle, in a windowed list");
+  }
 
   frame(); u.selectAll();
   let step = 0;
