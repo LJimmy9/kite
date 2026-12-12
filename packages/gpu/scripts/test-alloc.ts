@@ -764,6 +764,47 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   assert.equal(u.animating, true); assert.equal(u.frame(800, 600, 1, drawScroller, 7000), bare, "gone after a second"); assert.equal(u.animating, false);
   const uBare = new Ui({ fonts: [{ family: "sans-serif", size: 10 }], scrollbar: 0 }), drawn = uBare.frame(800, 600, 1, drawScroller, 1);
   uBare.wheel(vx + 10, vy + 10, 50); assert.equal(uBare.frame(800, 600, 1, drawScroller, 2), drawn);
+  // While it shows, the thumb can be held and dragged: a press on it that moves on takes it along, and the slot goes
+  // as far along its 200 px as the thumb along its track (64 px). A mouse presses nothing under it, and its thumb
+  // fades a second after the release.
+  const tin = u[UI_INTERNAL];
+  u.wheel(vx + 10, vy + 10, 1); slot[0] = 100; u.frame(800, 600, 1, drawScroller, 8000);
+  u.pointer(vx + 90, vy + 40, true); assert.deepEqual([tin.dg, tin.dm, u.pressedId, slot[0]], [-3, 0, 0, 100], "pressed, within 14 px of the edge");
+  u.pointer(vx + 30, vy + 56, true); assert.deepEqual([tin.dm, slot[0], u.cursor], [1, 150, "default"], "16 px down the track: 50 px on"); u.pointer(vx + 30, vy + 900, true); assert.equal(slot[0], 200, "and no further than the end");
+  u.pointer(vx + 30, vy - 50, true); assert.equal(slot[0], 0); u.pointer(vx + 30, vy + 40, true); assert.equal(slot[0], 100);
+  assert.equal(u.frame(800, 600, 1, drawScroller, 12000), bare + 1, "it is up for as long as it is held"); assert.equal(u.animating, false);
+  u.pointer(vx + 30, vy + 40, false); u.frame(800, 600, 1, drawScroller, 12100); assert.deepEqual([tin.dg, u.clickedId], [0, 0], "let go: no click");
+  assert.equal(u.frame(800, 600, 1, drawScroller, 12900), bare + 1); assert.equal(u.frame(800, 600, 1, drawScroller, 13200), bare, "and gone a second after");
+  // A press beside it presses what is there; a mouse resting on it keeps it up.
+  u.wheel(vx + 10, vy + 10, 1); slot[0] = 100; u.frame(800, 600, 1, drawScroller, 14000);
+  u.pointer(vx + 80, vy + 40, true); assert.equal(tin.dg, 0); assert.notEqual(u.pressedId, 0); u.pointer(-1, -1, false);
+  u.pointer(vx + 96, vy + 40, false); u.frame(800, 600, 1, drawScroller, 14900);
+  assert.equal(u.frame(800, 600, 1, drawScroller, 15800), bare + 1, "kept up"); u.pointer(-1, -1, false); assert.equal(u.frame(800, 600, 1, drawScroller, 16900), bare, "until the mouse leaves it");
+  // Under a finger, what is no more than four times as long as its part in view has the thumb a wheel's has: no wider,
+  // gone after a second and not to be held, so that a swipe that begins on it scrolls as any other.
+  tin.th = 1; u.wheel(vx + 10, vy + 10, 1); slot[0] = 100; u.frame(800, 600, 1, drawScroller, 17000); assert.deepEqual(last(bare + 1), [vx + 95, vy + 34, 3, 32, 0x99]);
+  u.pointer(vx + 90, vy + 40, true); assert.notEqual(tin.dg, -3, "a press there is on what is under it"); assert.notEqual(u.pressedId, 0); u.pointer(-1, -1, false); assert.equal(u.frame(800, 600, 1, drawScroller, 18100), bare, "gone");
+  // On what is longer it is the finger's: wider (6 px), no shorter than 44 px, and it stays, to be held within 32 px of the edge.
+  rows = 50; slot[0] = 700; const tall = u.frame(800, 600, 1, drawScroller, 19000);
+  u.wheel(vx + 10, vy + 10, 1); slot[0] = 700; u.frame(800, 600, 1, drawScroller, 20000);
+  assert.equal(u.frame(800, 600, 1, drawScroller, 30000), tall + 1, "ten seconds on"); assert.deepEqual(last(tall + 1), [vx + 92, vy + 28, 6, 44, 0x99]); assert.equal(u.animating, false);
+  u.pointer(vx + 72, vy + 50, true); assert.equal(tin.dg, -3); assert.notEqual(u.pressedId, 0, "what is under it is pressed until the finger moves on");
+  u.pointer(vx + 72, vy + 63, true); assert.deepEqual([u.pressedId, slot[0]], [0, 1050], "13 px of its 52: a quarter of the way on");
+  u.pointer(vx + 72, vy + 63, false); u.pointer(-1, -1, false); assert.equal(u.clickedId, 0); assert.equal(u.frame(800, 600, 1, drawScroller, 40000), tall + 1, "it stays after the finger is lifted");
+  // A tap lets it go, and does what a tap does: also one on the thumb, which is a tap on what is under it.
+  u.pointer(vx + 72, vy + 63, true); u.pointer(vx + 72, vy + 63, false); assert.notEqual(u.clickedId, 0, "the tap is a tap"); assert.equal(slot[0], 1050);
+  assert.equal(u.frame(800, 600, 1, drawScroller, 50000), tall + 1); assert.equal(u.animating, true, "and the thumb fades"); assert.equal(last(tall + 1)[4], 0x99);
+  u.pointer(-1, -1, false); assert.equal(u.frame(800, 600, 1, drawScroller, 50150), tall + 1); assert.equal(last(tall + 1)[4], 0x4c); assert.equal(u.frame(800, 600, 1, drawScroller, 50300), tall, "gone");
+  // So does a tap on nothing, which asks for the frame that shows it.
+  u.wheel(vx + 10, vy + 10, 1); u.frame(800, 600, 1, drawScroller, 60000); u.pointer(700, 500, true); assert.equal(u.pointer(700, 500, false), true, "a frame to fade in");
+  u.pointer(-1, -1, false); assert.equal(u.frame(800, 600, 1, drawScroller, 70000), tall + 1); assert.equal(u.frame(800, 600, 1, drawScroller, 70300), tall, "gone");
+  rows = 10;
+  tin.th = 0; slot[0] = 0;
+  // What a frame scrolls under a still pointer is hovered in that frame, which draws once more for it: not in the next.
+  let ran = 0; const counted = (ui: Ui): void => { ran++; drawScroller(ui); };
+  u.pointer(vx + 10, vy + 10, false); u.frame(800, 600, 1, counted, 80000); assert.equal(u.hoveredId, 20);
+  ran = 0; u.wheel(vx + 10, vy + 10, 45); u.frame(800, 600, 1, counted, 80100); assert.deepEqual([u.hoveredId, ran, u.animating], [21, 2, false], "in the frame that scrolled");
+  ran = 0; u.frame(800, 600, 1, counted, 80200); assert.deepEqual([u.hoveredId, ran], [21, 1], "and that was all"); u.pointer(-1, -1, false); slot[0] = 0; u.frame(800, 600, 1, drawScroller, 90000);
 
   // Characters without a glyph are added on first use; draw runs again so its measure() calls see them.
   const T_ACCENT = utf8("café ★"), uChars = new Ui({ fonts: [{ family: "sans-serif", size: 10 }] });
@@ -795,7 +836,7 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   assert.deepEqual(ends("xx aaa bbb", 30, 8, 3), [2, 7, 10], "offsets are into the text");
   const sliced = { data: utf8("##aaa bbb"), offset: 2, length: 7 };
   assert.equal(breakLines(u, 0, sliced, 30, lines), 2); assert.deepEqual([...lines.subarray(0, 2)], [4, 7], "Bytes offsets are relative");
-  console.log("PASS @kite/gpu style rewrite, place(), scrollSlot(slot), characters on first use, setFonts, breakLines");
+  console.log("PASS @kite/gpu style rewrite, place(), scrollSlot(slot) and its thumb, held and dragged, characters on first use, setFonts, breakLines");
 
   const T_PARA = utf8("The quick brown fox jumps over the lazy dog. ".repeat(8));
   const newLoop = (n: number): void => {
@@ -1168,7 +1209,7 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   u.deselect(); assert.equal(u.selectedText(), "");
   // A finger: the press asks its host for a rest of 450 ms (so a swipe can scroll), which selects the word under it.
   u.pointer(47, 15, true); assert.deepEqual([inner.dh & 0xffff, inner.dh & 0x40000], [450, 0x40000]); frame();   // frames go by while it rests
-  assert.equal(inner.lf(true), true); assert.equal(u.selectedText(), "brave"); frame(); assert.equal(inner.h(), false); assert.equal(u.selectedText(), "brave", "the finger still, the word stays");
+  assert.equal(inner.lf(true), true); assert.equal(u.selectedText(), "brave"); frame(); assert.equal(u.selectedText(), "brave", "the finger still, the word stays");
   u.pointer(111, 15, true); u.pointer(-1, -1, false);
   assert.equal(u.selectedText(), "brave world", "and moving on extends it");
   u.pointer(47, 15, false); assert.equal(u.cursor, "text", "the pointer is over text"); u.pointer(300, 300, false); assert.equal(u.cursor, "default");
@@ -1191,8 +1232,8 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   scrim = true; frame(); assert.deepEqual([B[24], B[27]], [-1, 13], "under something drawn later that takes presses, a handle is neither drawn nor there to press");
   scrim = false; inner.th = 0; assert.equal(frame(), bare + 4, "a mouse's selection has none (here: four more texts selected)"); assert.equal(B[24], 0);
   // While a drag is held, the far end is whatever is under the pointer: also after a frame scrolled other text there.
-  u.pointer(47, 15, true); u.pointer(75, 15, true); nudge = -12; frame(); assert.equal(u.selectedText(), "brave");
-  assert.equal(inner.h(), true, "the host looks again after each frame"); assert.equal(u.selectedText(), "brave w"); assert.equal(inner.h(), false, "once");
+  u.pointer(47, 15, true); u.pointer(75, 15, true); assert.equal(u.selectedText(), "brave"); nudge = -12; frame();
+  assert.equal(u.selectedText(), "brave w", "the frame looks again"); assert.equal(u.animating, true, "and asks for the one that shows it"); frame(); assert.equal(u.animating, false, "once");
   u.pointer(75, 15, false); nudge = 0; frame();
   // Text under something drawn later that takes presses (a sheet's scrim) is not selected through it: not by a drag
   // that begins on it, nor by one that reaches it from the text below, and the pointer is not over text there.

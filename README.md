@@ -296,7 +296,9 @@ through all the data is yours.
 **Keyboard and screen readers.** A canvas has neither, so mount() keeps a mirror of each frame in the page, right
 after the canvas: an invisible `<button>` over every node that can be pressed and a `<span>` over every text (the
 text inside a control, which names it, is there for the browser's find and hidden from a screen reader), in draw
-order, brought up to date a tenth of a second after the frames, and after a scroll once it has come to rest. Tab
+order, brought up to date a tenth of a second after the last frame (while frames keep coming, once a second, and
+not while something is held or scrolled), in groups the browser leaves out of its own work while they are out of
+sight: a few thousand texts cost a move of the pointer nothing. Tab
 and Shift+Tab walk the controls with a ring drawn around the one they are on, Enter and Space press it, and a
 screen reader reads the page and presses what it reads. A `toggle()` is a `role="switch"` with its state,
 SELECTED is `aria-current`, DISABLED is `disabled`, and what a scrim covers is `inert`. What a `scrollSlot()`
@@ -327,9 +329,10 @@ A pinned element takes its node's place in the mirror, so Tab reaches it in orde
 
 **Animation.** Mount draws only when invalidated, and [springs and glides](#motion) keep the frames coming until
 they rest. For motion of your own (physics, a game), advance it in draw by `ui.dt` and call `ui.animate()` while
-it moves; draw runs twice on frames with a click (and when the font atlas gains characters), and `dt` is 0 the
-second time, so nothing advances twice. When state changes outside draw (a network reply, a timer), call
-`app.invalidate()` or `ui.invalidate()`.
+it moves; draw runs twice on frames with a click (and when the font atlas gains characters, or the frame has
+moved something else under a pointer that is still: a scroll, a sheet that opens; it is hovered in that same
+frame), and `dt` is 0 the second time, so nothing advances twice. When state changes outside draw (a network
+reply, a timer), call `app.invalidate()` or `ui.invalidate()`.
 
 ```ts
 function draw(ui: Ui): void {
@@ -382,11 +385,14 @@ button) doesn't need to be drawn last: call `ui.raise()` on it. Raised nodes sta
 scrim and sheet as well if something under them is raised. For a box that is just an x/y and a size,
 `ui.sprite(x, y, w, h, style)` is `row` + `place` + `end` in one call.
 
-**Scrolling.** `vlist(total, slot, count, drawRow)` scrolls a list by whole rows; for anything else, open a clipped
-container and call `ui.scrollSlot(slot)` with a one-element `Uint32Array`: wheel, touch drags and flings move the
-slot by the pixel, and layout clamps it to the content. For a second after it moved, what scrolls itself shows a
-thumb along its far edge, as a phone does (the `scrollbar` option is its colour, 0 for none). `ui.scroll(px)`
-scrolls by an offset you manage.
+**Scrolling.** `vlist(total, slot, count, drawRow)` scrolls a list by whole rows; for anything else, open a
+clipped container and call `ui.scrollSlot(slot)` with a one-element `Uint32Array`: wheel, touch drags and flings
+move the slot by the pixel, and layout clamps it to the content. What scrolled shows a thumb along its far edge
+(the `scrollbar` option is its colour, 0 for none), which can be held and dragged, so that a hundred thousand
+rows are one short drag: the wheel's is up for a second, and for as long as the mouse is on it; a finger's, on
+what is more than four screens long, is wider and stays until a tap anywhere, which does what a tap does (on
+less it shows and fades, and no swipe that begins there takes it). `ui.scroll(px)` scrolls by an offset you
+manage.
 
 **Themes and resizable sizes.** Styles are registered once, but `style(input, id)` rewrites one in place and
 `styles(dark, S)` rewrites a whole record; redraw afterwards. Every node using the style changes, so values that

@@ -124,7 +124,7 @@ export async function sampleHeap(cdp: Cdp, samplingInterval: number, during: () 
   await during();
   const { profile } = await cdp.send<{ profile: { head: Node } }>("HeapProfiler.stopSampling"), sites = new Map<string, AllocSite>();
   (function walk(n: Node, path: string[]): void {
-    const f = n.callFrame, file = f.url.replace(/^.*\//, ""), at = `${f.functionName || "(anonymous)"} ${file}:${f.lineNumber + 1}`, here = [...path, at];
+    const f = n.callFrame, file = f.url.replace(/^.*\//, "").replace(/[?#].*/, ""), at = `${f.functionName || "(anonymous)"} ${file}:${f.lineNumber + 1}`, here = [...path, at];
     if (n.selfSize) { const s = sites.get(at) ?? { fn: f.functionName, file, at, bytes: 0, via: here.slice(-4).join(" > ") }; s.bytes += n.selfSize; sites.set(at, s); }
     for (const c of n.children ?? []) walk(c, here);
   })(profile.head, []);

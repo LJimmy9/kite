@@ -71,16 +71,19 @@ export interface UiOptions {
   readonly rootStyle?: Style;
   /**
    * The colour behind selected text (default 0x3b82f670; opaque, of a finger's handles on it), of the ring around
-   * the node the keyboard is on (0x93c5fdff), and of the thumb that shows for a second, along the far edge of what
-   * scrolls itself, where it has been scrolled to (0x80808099; 0 for none).
+   * the node the keyboard is on (0x93c5fdff), and of the thumb that shows, along the far edge of what scrolls
+   * itself, where it has been scrolled to, and can be dragged there (0x80808099; 0 for none).
    */
   readonly selection?: number; readonly focusRing?: number; readonly scrollbar?: number;
 }
 export interface UiInternal {
   a: FontAtlas; readonly quadBuffer: ArrayBuffer; readonly f: Float32Array;
   readonly K: number; V: number; z(dpr: number): void; readonly B: Float64Array;
-  /** Set by mount: draws a frame soon (invalidate()). The draggable id under a press; hovers what is under a still pointer. */
-  Z: (() => void) | null; readonly dg: number; readonly dh: number; h(): boolean; lf(rest?: boolean): boolean; cs(): boolean;
+  /**
+   * Set by mount: draws a frame soon (invalidate()). The draggable id under a press (-2: text, a selection's
+   * handle; -3: the thumb of what scrolls). `d`: the pointer is down.
+   */
+  Z: (() => void) | null; readonly dg: number; readonly dh: number; readonly d: number; lf(rest?: boolean): boolean; cs(): boolean;
   /**
    * Selects the word (1) or the whole text (2) at the point last hit-tested.
    * `th`: the pointer is a finger, so a selection has a handle at each end, to drag it by. Where they are is in
@@ -114,7 +117,7 @@ const MAX_DEPTH = 32, LAYOUT_UNDERFLOW = 1, LAYOUT_TOO_DEEP = 2;
 /** AUTO ids start here, above any id an app picks, and stay small integers for V8 (below 2^30). */
 const AUTO_BASE = 1 << 29;
 /** What is pressed while a press on text may become a selection: no node's id. */
-const TEXT = -2, DEC = new TextDecoder(), ENC = new TextEncoder();
+const TEXT = -2, THUMB = -3, DEC = new TextDecoder(), ENC = new TextEncoder();
 // A word, as browsers have it: letters, digits, "_" and what lies beyond ASCII other than punctuation and symbols
 // (the Latin-1 ones, U+2000…2BFF, U+3000…303F and past U+FFFF: “ ” — − · … → 、 and emoji), with the apostrophe
 // (' or ’) between two of those (it's) and the "," or "." between two digits (178,648.50). Whether byte `i` of
@@ -168,7 +171,8 @@ const MAX_LISTS = 16, WHEEL_PX_PER_ROW = 32, NO_SLOT = new Uint32Array(1);
 //   would be boxed), 16 the time draw asked to be woken at (0: none), 17–18 the point being hit-tested,
 //   19 `speed` (as a field, its first fraction would change the field's type and de-optimise every method),
 //   20–21 how far the node dropped this frame was dragged, 22–27 the selection's handles (UiInternal.th), 28–29 how far
-//   from the selection's end the pointer dragging it was pressed, 30 when the last scroll's thumb came up, 31 which
+//   from the selection's end the pointer dragging it was pressed (28: how far into the thumb it holds), 30 when
+//   the last scroll's thumb came up (0: it stays; -1: with the frame to come; -2: then, and fading), 31 which
 //   of the places it counted find() selected (from 1), 32–35 where the two ends of that went when it was scrolled to.
 // Modifiers (mo, Float64): 6 slots each, in node order: node offset, type, then up to four values. Types: 0 alpha
 //   (0–255), 1 shift (dx, dy), 2 colour (high and low 16 bits), 3 glide (key, parent offset, ms, bounce), 4 size
@@ -258,7 +262,7 @@ export class Ui {
   //       2 whole texts) with the bytes of the one it began on, wd()'s answer, and whether find() made it (it may
   //       then be in a button's label)
   //   cb  the byte ca() found                 co  colours: the selection's, the focus ring's, the handles', the thumb's
-  //   sw  the slot that was scrolled last, while its thumb shows (since B[30]; -1: since the frame to come)
+  //   sw  the slot that was scrolled last, while its thumb shows (since B[30])
   //   th  the selection has handles (UiInternal)
   //   ra/rf  the bytes its two ends were made on: when a frame draws other text in their place, it is let go (what
   //       find() selected: when the two texts it ends in say anything else)
@@ -319,7 +323,7 @@ export class Ui {
   get cursor(): string {
     const { dg, dl, v } = this;
     if (this.cu) return this.cu;
-    if (dg && this.dm) return dg < 0 ? "text" : this.dh & 0x10000 ? "pointer" : "grabbing";
+    if (dg && this.dm) return dg === TEXT ? "text" : dg < 0 ? "default" : this.dh & 0x10000 ? "pointer" : "grabbing";
     for (let i = this.dn << 1; (i -= 2) >= 0; ) if (dl[i] === v) return dl[i + 1]! & 0x10000 ? "pointer" : "grab";
     return v ? "pointer" : this.ot() ? "text" : "default";
   }
@@ -420,24 +424,34 @@ export class Ui {
     return this.g(down, extend) || moved;
   }
 
-  /** Hovers whatever is under the pointer now, after a frame moved things under it; true when that changed. */
+  /** Hovers whatever is under the pointer now, after a frame moved things under it (frame()); true when that changed. */
   private h(): boolean { const b = this.B; b[17] = b[9]!; b[18] = b[10]!; return b[9]! >= 0 && this.g(this.d > 0, false); }
 
   /** The pointer is at B[17..18] with the button `down`: updates hover, press, click and drag. */
   private g(down: boolean, extend: boolean): boolean {
     const b = this.B, s = this.se, wasHovered = this.v, wasPressed = this.p, x = b[17]!, y = b[18]!;
-    let hit = x < 0 || y < 0 ? 0 : this.ht(), dragged = 0;
+    let hit = x < 0 || y < 0 ? 0 : this.ht(), dragged = 0, on = -99, to = -1;
+    // The thumb of what scrolled last, while it shows, can be held: a press on it (a finger's, where it is one's to
+    // hold (tb()), within 32 px of that edge; a mouse's within 14) that moves on takes it along, to where the
+    // pointer goes (`to`), until the release; one that does not is a finger's tap on what is under it. A mouse over
+    // it keeps it up (its second runs from the last frame the mouse was on it), and presses nothing.
+    for (let i = this.sw && x >= 0 ? this.sc : 0; i--; ) if (this.ss[i] === this.sw && this.sm[i]! > 0) {
+      const k = this.tb(i), e = this.sn[i]! + 17 - k, m = k > 8 ? y : x, c = this.F[e]! + this.F[e + 2]! - (k > 8 ? x : y), max = this.sm[i]!, t = (m - b[28]! - b[2]!) / b[3]! * max + .5;
+      if (this.dg === THUMB) to = t < 0 ? 0 : t > max ? max : t;
+      else if (c >= 0 && c < (b[4] ? 32 : this.th ? 0 : 14) && m > b[0]! - 12 && m < b[0]! + b[1]! + 12) { on = m - b[0]!; if (!this.th && b[30]! > 0) b[30] = b[7]!; }
+    }
     if (down && !this.d) {
       this.p = hit; b[11] = x; b[12] = y; b[28] = b[29] = s[10] = this.dm = this.dg = this.dh = 0;
+      if (on > -99) { this.dg = THUMB; b[28] = on; if (!this.th) this.p = 0; }
       // On a handle of the selection (within a finger of its knob, the nearer of the two): that end follows the
       // pointer from here, as far from it as it was pressed, and the other end stays.
-      let k = -1, near = 576;
+      let k = -1, near = this.dg ? 0 : 576;
       for (let i = 2; i--; ) { const o = 22 + i * 3, lf = b[o + 2]!, dx = x - b[o]!, dy = y - b[o + 1]! - (i ? lf + 5 : -5), e = dx * dx + dy * dy; if (lf > 0 && e < near) { near = e; k = i; } }
       if (k >= 0) {
         const o = 22 + k * 3, i = 4 + k * 2, no = s[i]!, byte = s[i + 1]!;
         b[28] = x - b[o]!; b[29] = y - b[o + 1]! - b[o + 2]! * .5;
         this.sx(s[10 - i]!, s[11 - i]!, true); this.sx(s[8] = no, s[9] = byte, false); this.dg = TEXT; this.dm = dragged = 1; this.p = 0;
-      } else {
+      } else if (!this.dg) {
         for (let l = this.dl, i = this.dn << 1; hit && (i -= 2) >= 0; ) if (l[i] === hit) { this.dg = hit; this.dh = l[i + 1]!; }
         const no = this.dg ? 0 : this.ca();
         if (no && !b[0]) {
@@ -451,12 +465,14 @@ export class Ui {
       // A drag ends as a drop, never a click. A toggle that was only tapped is swept alone.
       // The drop's distance is kept apart: a lifted finger's pointer leaves before the drop's frame is drawn.
       // (And one that is cancelled is gone at the release: its drop is where it was last seen.)
-      if (this.dm) { this.dk = this.dg; b[20] = (x < 0 ? b[9]! : x) - b[11]!; b[21] = (y < 0 ? b[10]! : y) - b[12]!; }
+      // (A thumb that a mouse held fades a second on; one that stayed, a finger's, goes with a tap anywhere.)
+      if (this.dm) { this.dk = this.dg; b[20] = (x < 0 ? b[9]! : x) - b[11]!; b[21] = (y < 0 ? b[10]! : y) - b[12]!; if (this.dg === THUMB && !this.th) b[30] = -1; }
       else {
         if (this.p && hit === this.p) { this.k = hit; this.sb(); }
+        if (x >= 0 && this.sw && !b[30]) { b[30] = -2; dragged = 1; }
         // A click on text or on nothing lets the selection go, and one on text leaves its anchor there (for Shift).
         // Not the second or third of a double or triple click, which has just selected.
-        if (x >= 0 && !s[10] && (this.dg === TEXT || !this.p)) { dragged = +this.hasSelection; this.sx(this.dg === TEXT ? this.ca() : 0, this.cb, true); }
+        if (x >= 0 && !s[10] && (this.dg === TEXT || !this.p)) { dragged |= +this.hasSelection; this.sx(this.dg === TEXT ? this.ca() : 0, this.cb, true); }
       }
       this.p = this.dg = this.dm = 0;
     } else if (this.dg) {
@@ -464,6 +480,7 @@ export class Ui {
       if (dx * dx + dy * dy > 16 && this.lf()) dragged = 1;
       const moved = this.dm > 0 && (x !== px || y !== py);
       if (moved) dragged = 1;
+      if (this.dm && this.dg === THUMB && to >= 0) this.sw![0] = to;
       if (this.dm && this.dg === TEXT) {
         // The selection's far end goes where the pointer does, also when a frame has scrolled other text under it.
         // After a double or triple click or a finger's rest it grows by words or whole texts: from the one it began
@@ -496,13 +513,15 @@ export class Ui {
    * The hold on the pressed node begins, by movement or because its host says the finger has rested long enough
    * (`rest`): from here on it is dragged or, a toggle, flipped, with a sweep under way. Text is selected from where
    * it was pressed (what was selected is let go), or from the word or whole text a double or triple click or a
-   * finger's rest has just selected there, by words or whole texts. False if there is nothing to begin.
+   * finger's rest has just selected there, by words or whole texts. The thumb of what scrolls is held. False if
+   * there is nothing to begin.
    */
   private lf(rest = false): boolean {
     const b = this.B;
     if (!this.dg || this.dm) return false;
     this.dm = 1;
-    if (this.dg > 0) this.sb(); else { const s = this.se; this.p = 0; b[17] = b[11]!; b[18] = b[12]!; if (!s[10]) this.sx(s[8] = this.ca(), s[9] = this.cb, true); if (rest) this.su(1); }
+    if (this.dg > 0) this.sb(); else if (this.dg === THUMB) this.p = b[30] = 0;   // held: it stays for as long
+    else { const s = this.se; this.p = 0; b[17] = b[11]!; b[18] = b[12]!; if (!s[10]) this.sx(s[8] = this.ca(), s[9] = this.cb, true); if (rest) this.su(1); }
     return true;
   }
   /**
@@ -653,8 +672,29 @@ export class Ui {
       see(no, id, st, h);
     }
   }
-  private fm(no: number, type: number): number { const mo = this.mo; for (let i = 0; i < this.mn && mo[i]! <= no; i += 6) if (mo[i] === no && mo[i + 1] === type) return i; return -1; }
+  /** Where node `no` has a mark of `type`, or -1: the marks are in the nodes' order, so by halving (a long text has one to a block). */
+  private fm(no: number, type: number): number {
+    const mo = this.mo;
+    let i = 0, end = this.mn / 6;
+    while (i < end) { const mid = (i + end) >> 1; if (mo[mid * 6]! < no) i = mid + 1; else end = mid; }
+    for (i *= 6; i < this.mn && mo[i] === no; i += 6) if (mo[i + 1] === type) return i;
+    return -1;
+  }
   private sa(no: number, i: number): number { while (i-- && (this.sr[i] || this.sn[i]! >= no || this.le(this.sn[i]!) < no)); return i; }
+  /**
+   * The thumb of scroll container `i` as the last frame laid it out, along the container's axis: where it starts
+   * in B[0], its length in B[1] (as much of the track as the part in view is of the whole; no less than 24 px, 44
+   * for a finger), where it starts at offset 0 in B[2] and how far it goes from there in B[3]. B[4] is 1 where it
+   * is a finger's to hold: under a finger, on what is more than four times as long as the part in view. There a
+   * drag of the thumb goes further than a swipe; on less it would only be where a swipe begins, and take it.
+   * Returns the node slot of that axis's coordinate: 9 down, 8 across.
+   */
+  private tb(i: number): number {
+    const p = this.sn[i]!, nf = this.F, b = this.B, k = 9 - (this.I[p]! & 7), r = this.sr[i]!, max = this.sm[i]!, at = this.ss[i]![0]!;
+    const L = nf[p + k + 2]! - 4, vis = r ? (L + 4) / (nf[r + k + 2]! || WHEEL_PX_PER_ROW) : L + 4, part = L * vis / (max + vis), min = (b[4] = +(this.th > 0 && max > 3 * vis)) ? 44 : 24;
+    b[1] = part > min ? part : min < L ? min : L; b[2] = nf[p + k]! + 2; b[3] = L - b[1]!; b[0] = b[2]! + b[3]! * (at < max ? at / max : 1);
+    return k;
+  }
   private sl(i: number): number {
     const p = this.sn[i]!, nf = this.F, b = this.B;
     b[0] = nf[p + 8]!; b[1] = nf[p + 9]!; b[2] = nf[p + 10]!; b[3] = nf[p + 11]!; b[4] = +!(this.I[p]! & 7); b[5] = this.sm[i]!;
@@ -1031,7 +1071,7 @@ export class Ui {
       const unit = r ? nf[r + 11 - (this.I[p]! & 7)]! || WHEEL_PX_PER_ROW : 1;
       const rows = Math.trunc((this.wa += dy) / unit), next = at + rows;
       this.wa -= rows * unit;
-      slot[0] = next < 0 ? 0 : next > max ? max : next; this.sw = slot; this.B[30] = -1;
+      slot[0] = next < 0 ? 0 : next > max ? max : next; this.sw = slot; this.tb(i); this.B[30] = this.B[4] ? 0 : -1;
       return true;
     }
     return false;
@@ -1052,7 +1092,9 @@ export class Ui {
 
   /**
    * Builds, lays out and encodes one frame of `width` × `height` CSS pixels by calling `draw`. When the pointer
-   * clicked something, `draw` runs twice so the click's effects show in the same frame. Returns the quad count.
+   * clicked something, `draw` runs twice so the click's effects show in the same frame, and once more when the frame
+   * has moved something else under a pointer that is still (a scroll, a sheet that opens): it is hovered in this
+   * frame, not in the next. Returns the quad count.
    * Throws if `draw` throws, leaves a row()/col() open, calls end() too often, or nests deeper than 32; the click is
    * still consumed and the previous frame's quads stay, so the next frame starts clean.
    * `now` is the frame's time in milliseconds, which springs and `dt` advance by; left out, each frame is 16.67 ms
@@ -1061,20 +1103,27 @@ export class Ui {
   frame(width: number, height: number, dpr: number, draw: (ui: Ui) => void, now?: number): number {
     // `+now` keeps the time a float in both branches (a default parameter would box it, 16 bytes a frame).
     const b = this.B, t = now === undefined ? b[7]! + 16.67 : +now, dt = t - b[7]!;
-    b[7] = t; b[8] = (dt > 100 || dt < 0 ? 16.67 : dt) * b[19]!; b[13] = this.still ? 1e6 : b[8]; b[16] = this.A = 0; this.fc++;
+    b[7] = t; b[13] = b[8] = (dt > 100 || dt < 0 ? 16.67 : dt) * b[19]!; if (this.still) b[13] = 1e6; b[16] = this.A = 0; this.fc++;
     if (this.ac > this.ak.length >> 1) this.gA();
     this.W = width; this.G = height; this.z(dpr);
     try { this.w(draw); } finally { this.k = this.dk = this.sp = 0; }
     // Draw again after a click or drop, or after the atlas gained characters (so draw's measure() calls see them).
     if (this.m() || this.y) { b[8] = 0; this.w(draw); }
-    const s = this.se, T = this.T;
-    if (s[0] && (T[s[0] >> 4] !== this.ra || T[s[2]! >> 4] !== this.rf || (s[15] && this.hs() !== this.fh))) s.fill(0);
-    this.l(); if (this.m()) this.l();
-    for (let tries = 0; tries < 4; tries++) {
-      this.oQ = 0; this.R(width, height);
-      if (this.m()) continue;
-      if (!this.oQ) break;
-      this.gQ();
+    for (let s = this.se, T = this.T, pass = 0; ; pass++) {
+      if (s[0] && (T[s[0] >> 4] !== this.ra || T[s[2]! >> 4] !== this.rf || (s[15] && this.hs() !== this.fh))) s.fill(0);
+      this.l(); if (this.m()) this.l();
+      for (let tries = 0; tries < 4; tries++) {
+        this.oQ = 0; this.R(width, height);
+        if (this.m()) continue;
+        if (!this.oQ) break;
+        this.gQ();
+      }
+      // What all this has moved under a still pointer is hovered now, and drawn so: once. What else that changes (a
+      // selection being dragged ends where the pointer is, in text that scrolls), and a second time, the next frame shows.
+      const was = this.v;
+      if (!this.h()) break;
+      if (pass || this.v === was) { this.A = 1; break; }
+      b[8] = 0; this.w(draw);
     }
     return this.Q;
   }
@@ -1412,16 +1461,16 @@ export class Ui {
         qf[qO + 11] = qf[qO + 10] = 12; qf[qO + 9] = k ? top + lf - 1 : top - 11; qf[qO + 8] = x - 6; qi[qO + 15] = qi[qO + 13] = 0; qi[qO + 14] = 24; qi[qO + 12] = this.co[2]!; qO += 16;
       }
     }
-    // What was scrolled last shows where it is for a second: a thumb along its far edge, as long as the part in
-    // view is of the whole, fading at the end. Over everything, like a page's own.
-    const sw = this.sw, age = sw ? hb[7]! - (hb[30]! < 0 ? hb[30] = hb[7]! : hb[30]!) : 1e3, tc = this.co[3]!;
+    // What was scrolled last shows where it is: a thumb along its far edge, as long as the part in view is of the
+    // whole, over everything, like a page's own, and there to be dragged (g()). A wheel's is up for a second,
+    // fading at the end. A finger's, on what is long (tb()), is wider and stays (B[30] 0) until a tap lets it go.
+    const sw = this.sw, t = hb[30]!, age = sw ? t ? hb[7]! - (t < 0 ? hb[30] = hb[7]! + (t + 1) * 700 : t) : 0 : 1e3, tc = this.co[3]!;
     if (age >= 1e3 || !tc) this.sw = null;
-    else if (age < 700) { if (!hb[16] || hb[30]! + 700 < hb[16]!) hb[16] = hb[30]! + 700; } else this.A = 1;
+    else if (age < 700) { if (t && (!hb[16] || hb[30]! + 700 < hb[16]!)) hb[16] = hb[30]! + 700; } else this.A = 1;
     for (let i = this.sc; this.sw && i--; ) if (this.ss[i] === sw && this.sm[i]! > 0 && qO < maxQ) {
-      const p = this.sn[i]!, k = 9 - (ni[p]! & 7), r = this.sr[i]!, max = this.sm[i]!, L = nf[p + k + 2]! - 4, vis = r ? (L + 4) / (nf[r + k + 2]! || WHEEL_PX_PER_ROW) : L + 4;
-      const part = L * vis / (max + vis), len = part < 24 ? 24 : part, at = sw![0]! < max ? sw![0]! / max : 1;
-      qf[qO + k - 8] = nf[p + k]! + 2 + (L - len) * at; qf[qO + k - 6] = len; qf[qO + 9 - k] = nf[p + 17 - k]! + nf[p + 19 - k]! - 5; qf[qO + 11 - k] = 3;
-      qi[qO + 7] = qi[qO + 5] = 0; qi[qO + 6] = 6; qi[qO + 4] = (tc & ~255) | ((tc & 255) * (age < 700 ? 1 : (1e3 - age) / 300)); qO += 8;
+      const k = this.tb(i), e = this.sn[i]! + 17 - k, w = hb[4] ? 6 : 3;
+      qf[qO + k - 8] = hb[0]!; qf[qO + k - 6] = hb[1]!; qf[qO + 9 - k] = nf[e]! + nf[e + 2]! - 2 - w; qf[qO + 11 - k] = w;
+      qi[qO + 7] = qi[qO + 5] = 0; qi[qO + 6] = w * 2; qi[qO + 4] = (tc & ~255) | ((tc & 255) * (age < 700 ? 1 : (1e3 - age) / 300)); qO += 8;
     }
     this.Q = qO >>> 3; this.K = clipCount; this.an = an;
   }

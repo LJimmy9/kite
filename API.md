@@ -558,7 +558,7 @@ Line height of `font` in CSS pixels: FontSpec.lineHeight if set, else a whole nu
 frame(width: number, height: number, dpr: number, draw: (ui: Ui) => void, now?: number): number
 ```
 
-Builds, lays out and encodes one frame of `width` × `height` CSS pixels by calling `draw`. When the pointer clicked something, `draw` runs twice so the click's effects show in the same frame. Returns the quad count. Throws if `draw` throws, leaves a row()/col() open, calls end() too often, or nests deeper than 32; the click is still consumed and the previous frame's quads stay, so the next frame starts clean. `now` is the frame's time in milliseconds, which springs and `dt` advance by; left out, each frame is 16.67 ms after the one before (so headless frames animate the same way every run).
+Builds, lays out and encodes one frame of `width` × `height` CSS pixels by calling `draw`. When the pointer clicked something, `draw` runs twice so the click's effects show in the same frame, and once more when the frame has moved something else under a pointer that is still (a scroll, a sheet that opens): it is hovered in this frame, not in the next. Returns the quad count. Throws if `draw` throws, leaves a row()/col() open, calls end() too often, or nests deeper than 32; the click is still consumed and the previous frame's quads stay, so the next frame starts clean. `now` is the frame's time in milliseconds, which springs and `dt` advance by; left out, each frame is 16.67 ms after the one before (so headless frames animate the same way every run).
 
 ### UiOptions
 
@@ -596,7 +596,7 @@ focusRing?: number
 scrollbar?: number
 ```
 
-The colour behind selected text (default 0x3b82f670; opaque, of a finger's handles on it), of the ring around the node the keyboard is on (0x93c5fdff), and of the thumb that shows for a second, along the far edge of what scrolls itself, where it has been scrolled to (0x80808099; 0 for none).
+The colour behind selected text (default 0x3b82f670; opaque, of a finger's handles on it), of the ring around the node the keyboard is on (0x93c5fdff), and of the thumb that shows, along the far edge of what scrolls itself, where it has been scrolled to, and can be dragged there (0x80808099; 0 for none).
 
 ### style
 

@@ -224,10 +224,10 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   // Safari's find only steps through text that can (it goes by the prefixed property), and its buttons cannot.
   const base = "position:absolute;margin:0;padding:0;border:0;pointer-events:none", unseen = base + ";opacity:0;overflow:hidden;user-select:none;-webkit-user-select:none", live = root.appendChild(document.createElement("div"));
   const glass = base + ";color:transparent;white-space:pre;letter-spacing:0;word-spacing:0;text-transform:none;text-indent:0;transform-origin:0 0;user-select:text;-webkit-user-select:text";
-  let vw = 1, vh = 1, dpr = 1, dirty = 1, raf = 0, dead = 0, cur = "", wake = 0, due = 0, pass = 0, texts = 0, moved = 0, asked = 0;
+  let vw = 1, vh = 1, dpr = 1, dirty = 1, raf = 0, dead = 0, cur = "", wake = 0, due = 0, pass = 0, texts = 0, asked = 0, rolled = 0;
   const rec = (i: number, e: HTMLElement, css: string, m = 1): Rec => {
-    const r = { e, i, b: new Float32Array(4).fill(-1), m, h: -1, s: -1, t: 0, p: -1 };
-    if (m) e.style.cssText = css;
+    const r = { e, i, b: new Float32Array(4).fill(-1), m, h: -1, s: 0, t: 0, p: -1 };
+    if (css) e.style.cssText = css;
     if (m < 2) { if (m) e.dataset.k = "" + i; recs.get(i)?.e.remove(); recs.set(i, r); }
     return r;
   };
@@ -254,15 +254,12 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   // the slot's offset with each pass of the mirror (`now`), not with each frame, which would have the browser
   // paint the mirror that often: between two passes only what is pinned in it moves. `org` is what to add to a
   // place on the canvas for its place in container j, `off` the offset last given to the element (-1: none yet,
-  // or lost on the way to another parent), `up` the container whose element this one's is in, and `was` the slot's
-  // offset a frame ago: `moved` says that one of them scrolled in this frame.
-  const lays: Rec[] = [], ends: Rec[] = [], tail: (HTMLElement | null)[] = [], org = new Float64Array(32), off = new Float64Array(16), was = new Float64Array(16), up = new Int8Array(16), into = new Int8Array(16), down = new Uint8Array(16);
+  // or lost on the way to another parent), and `up` the container whose element this one's is in.
+  const lays: Rec[] = [], ends: Rec[] = [], tail: (HTMLElement | null)[] = [], org = new Float64Array(32), off = new Float64Array(16), up = new Int8Array(16), into = new Int8Array(16), down = new Uint8Array(16);
   const nest = (now = 0) => {
-    moved = 0;
     for (let j = 0; j < inn.sc; j++) {
       const q = inn.sl(j), B = inn.B, x = B[0]!, y = B[1]!, w = B[2]!, h = B[3]!, d = down[j] = B[4]!, far = B[5]!, at = inn.ss[j]![0]!, o = up[j] = q < 0 ? -1 : into[q]!;
       into[j] = far > 8e6 ? o : j;
-      if (was[j] !== at) { was[j] = at; moved = 1; }
       if (q < -1 || far > 8e6) continue;
       if (!lays[j]) {
         // A scroll that is not the one given last is the browser's. Less than a pixel off is the same one, put on
@@ -283,26 +280,63 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
       org[2 * j] = (d ? 0 : has) - x; org[2 * j + 1] = (d ? has : 0) - y;
     }
   };
+  // What the mirror makes for a container that scrolls down lies in there in groups of 64, in the order it is
+  // drawn in, each in an element just as tall as they reach (`gr`): `content-visibility: auto` on it has the browser
+  // leave out the groups that are out of sight, when it lays out and paints and, with every move of the pointer,
+  // when it looks for what is under it (a document of a few thousand texts took it 3 ms a move). A find still goes
+  // through them all. `cnt` counts what a pass has put into each container, `tin` is the last of those in its group,
+  // and `held` what the group of the moment holds, with the box, the state and the font of each in `hv`: placed once
+  // the group is full or something that is in none (a pinned element, a container) ends it (fill()).
+  const gr: Rec[][] = [], tin: (HTMLElement | null)[] = [], cnt = new Int32Array(17), hn = new Uint8Array(16), held: Rec[] = [], hv = new Float64Array(6144);
+  const fill = (j: number) => {
+    const n = hn[j]!, at = j << 6, g = gr[j]?.[(cnt[j + 1]! - 1) >> 6];
+    let top = 1e9, end = -1e9;
+    if (!n || !g) return;
+    for (let i = 0, k = at * 6; i < n; i++, k += 6) if (hv[k + 4]) { top = Math.min(top, hv[k + 1]!); end = Math.max(end, hv[k + 1]! + hv[k + 3]!); }
+    if (end < top) top = end = 0;
+    box[0] = 0; box[1] = top; box[2] = lays[j]!.b[2]!; box[3] = end - top; put(g, true);
+    for (let i = 0, k = at * 6; i < n; i++, k += 6) { box[0] = hv[k]!; box[1] = hv[k + 1]! - top; box[2] = hv[k + 2]!; box[3] = hv[k + 3]!; put(held[at + i]!, hv[k + 4]! > 0, hv[k + 5]!); }
+    hn[j] = 0;
+  };
   // Puts `e` after what this pass has put into container j (-1: the root) so far; the container's own element first.
-  const slip = (j: number, e: HTMLElement): boolean => {
-    const r = lays[j], p = r ? r.e : root;
+  // `g` 1: into the container's group of the moment; 2: `e` is that group.
+  const slip = (j: number, e: HTMLElement, g = 0): boolean => {
+    const r = lays[j], c = cnt[j + 1]!;
+    let p: HTMLElement = r ? r.e : root, last = tail[j + 1];
     if (r && r.t !== pass) { r.t = pass; if (slip(up[j]!, p)) off[j] = -1; }
-    const next = tail[j + 1] ? tail[j + 1]!.nextSibling : p.firstChild, moved = next !== e;
+    if (g === 1) {
+      const to = (gr[j] ??= [])[c >> 6] ??= rec(j, document.createElement("div"), "position:absolute;content-visibility:auto", 2);
+      if (!(c & 63)) { fill(j); slip(j, to.e, 2); tin[j + 1] = null; }
+      cnt[j + 1] = c + 1; p = to.e; last = tin[j + 1];
+    } else if (!g && j >= 0) { fill(j); cnt[j + 1] = (c + 63) & ~63; }
+    const next = last ? last.nextSibling : p.firstChild, moved = next !== e;
     if (moved) p.insertBefore(e, next);
-    tail[j + 1] = e;
+    if (g === 1) tin[j + 1] = e; else tail[j + 1] = e;
     return moved;
+  };
+  // A new element of the mirror is a copy of the first of its kind (a text's: of its font and line), style and all:
+  // the browser reads a style once, not for each of a few thousand texts.
+  const casts = new Map<string, Rec>();
+  const cast = (key: number, tx: number, f: number): Rec => {
+    const B = inn.B, k = tx ? f + "," + B[6] + "," + inn.a.d : "";
+    let c = casts.get(k);
+    if (!c) { casts.set(k, c = rec(0, document.createElement(tx ? "span" : "button"), tx ? glass : unseen, 2)); if (tx) { box[0] = box[1] = 0; box[2] = f + inn.a.d * 256; box[3] = B[6]!; put(c, true, f); } }
+    const r = rec(key, c.e.cloneNode() as HTMLElement, "");
+    r.b[2] = c.b[2]!; r.b[3] = c.b[3]!;
+    return r;
   };
   const see = (no: number, id: number, st: number, hash: number) => {
     const tx = st & 4, key = tx ? --texts : id, B = inn.B, c = inn.sa(no, inn.sc), j = c < 0 ? -1 : into[c]!, ox = j < 0 ? 0 : org[2 * j]!, oy = j < 0 ? 0 : org[2 * j + 1]!;
-    const r = recs.get(key) ?? rec(key, document.createElement(tx ? "span" : "button"), tx ? glass : unseen), e = r.e;
-    slip(j, e); r.t = pass; r.p = j; if (!r.m) return;
+    const r = recs.get(key) ?? cast(key, tx, st >> 12), e = r.e, g = r.m && lays[j] && down[j] ? 1 : 0, set = st & 0xfdb;
+    slip(j, e, g); r.t = pass; r.p = j; if (!r.m) return;
     if (tx) { box[0] = B[4]! + ox; box[1] = B[5]! + oy; box[2] = (st >> 12) + inn.a.d * 256; box[3] = B[6]!; } else { box[0] = B[0]! + ox; box[1] = B[1]! + oy; box[2] = B[2]! - B[0]!; box[3] = B[3]! - B[1]!; }
-    put(r, !(st & 32), tx ? st >> 12 : -1);
+    if (g) { const k = (j << 6) + hn[j]!++; held[k] = r; hv.set(box, k * 6); hv[k * 6 + 4] = +!(st & 32); hv[k * 6 + 5] = tx ? st >> 12 : -1; }
+    else put(r, !(st & 32), tx ? st >> 12 : -1);
     // A text is what a browser's find looks through; what is pressed is named beside its text, which stays out of it.
     if (r.h !== hash) { r.h = hash; if (tx) e.textContent = inn.nm(no); else e.ariaLabel = inn.nm(no); }
-    if (r.s !== st) {
+    if (r.s !== set) {
       const level = (st >> 8) & 7;
-      r.s = st; e.inert = !!(st & 64); (e as HTMLButtonElement).disabled = !!(st & 1); e.ariaHidden = st & 2048 ? "true" : null;
+      r.s = set; e.inert = !!(st & 64); (e as HTMLButtonElement).disabled = !!(st & 1); e.ariaHidden = st & 2048 ? "true" : null;
       e.role = level ? "heading" : st & 128 ? "slider" : st & 8 ? "switch" : null; e.ariaLevel = level ? "" + level : null;
       e.ariaChecked = st & 8 ? "" + !!(st & 16) : null; e.ariaCurrent = st & 2 ? "true" : null;
     }
@@ -310,7 +344,8 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   };
   const gone = (r: Rec, key: number) => { if (r.t !== pass && r.m) { r.e.remove(); recs.delete(key); if (key === ui.focusedId) ui.focusedId = 0; } };
   const mirror = () => {
-    due = texts = asked = 0; pass++; tail.fill(null); nest(1); inn.sem(see); recs.forEach(gone);
+    due = texts = asked = 0; pass++; tail.fill(null); cnt.fill(0); nest(1); inn.sem(see); recs.forEach(gone);
+    for (let j = 0; j < 16; j++) { fill(j); for (let g = gr[j], i = g ? g.length : 0; i-- > (cnt[j + 1]! + 63) >> 6; ) g![i]!.e.remove(); }
     for (const r of lays) if (r && r.t !== pass) r.e.remove();
     nest(1); pin();
     if (inn.sy) { live.textContent = inn.sy; inn.sy = ""; }
@@ -326,9 +361,14 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     for (let i = 0; i < pins.length; i++) if (pins[i]!.i === ui.hoveredId && pins[i]!.e.matches(":read-write")) c = "text";
     if (c !== cur) canvas.style.cursor = cur = c;
   };
-  // Moves each pinned element onto its node's box, every frame, in the scroll container the mirror last found it in.
+  // Moves each pinned element onto its node's box, every frame, in the scroll container the mirror last found it in:
+  // whose own element is then put where the frame has that container first (nest(), which the mirror's passes do else).
   const pin = () => {
-    for (let i = 0; i < pins.length; i++) { const r = pins[i]!, j = r.p, on = ui.hitRect(r.i, box); if (j >= 0) { box[0]! += org[2 * j]!; box[1]! += org[2 * j + 1]!; } put(r, on); }
+    for (let i = 0, fresh = 0; i < pins.length; i++) {
+      const r = pins[i]!, j = r.p, on = ui.hitRect(r.i, box);
+      if (on && j >= 0) { if (!fresh++) { nest(); ui.hitRect(r.i, box); } box[0]! += org[2 * j]!; box[1]! += org[2 * j + 1]!; }
+      put(r, on);
+    }
   };
   // The selection's menu: Copy and Select all, as buttons of the page, so that the browser takes a press on Copy for
   // the user's. Over a selection a finger made it comes up once the finger is lifted: above the first handle, below
@@ -365,20 +405,21 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   // it half as large again, from the canvas's own pixels right after the frame. The end is the one nearer the finger.
   const lens = root.appendChild(document.createElement("canvas")), lc = lens.getContext("2d")!;
   const zoom = () => {
-    const B = inn.B, x = B[9]! - B[28]!, y = B[10]! - B[29]!, e = B[27]! > 0 && (B[24]! <= 0 || Math.abs(x - B[25]!) + Math.abs(y - B[26]!) < Math.abs(x - B[22]!) + Math.abs(y - B[23]!)) ? 25 : 22;
-    const on = inn.th > 0 && tid >= 0 && inn.dg < 0 && inn.dm > 0 && B[e + 2]! > 0, w = 132, h = 44, sw = w / 1.5, sh = h / 1.5, ex = B[e]!, ey = B[e + 1]! + B[e + 2]! / 2;
+    const B = inn.B, held = inn.th > 0 && tid >= 0 && inn.dg === -2 && inn.dm > 0, x = held ? B[9]! - B[28]! : 0, y = held ? B[10]! - B[29]! : 0;
+    const e = held && B[27]! > 0 && (B[24]! <= 0 || Math.abs(x - B[25]!) + Math.abs(y - B[26]!) < Math.abs(x - B[22]!) + Math.abs(y - B[23]!)) ? 25 : 22, on = held && B[e + 2]! > 0;
     // Shown and hidden by its own style, like the menu: a page's rule for its canvas (display: block) would undo the attribute.
     if (lens.hidden === on) lens.style.display = (lens.hidden = !on) ? "none" : "block";
     if (!on) return;
+    const w = 132, h = 44, sw = w / 1.5, sh = h / 1.5, ex = B[e]!, ey = B[e + 1]! + B[e + 2]! / 2;
     if (lens.width !== Math.round(w * dpr)) { lens.width = w * dpr; lens.height = h * dpr; }
     lc.drawImage(canvas, Math.max(0, Math.min(vw - sw, ex - sw / 2)) * dpr, Math.max(0, Math.min(vh - sh, ey - sh / 2)) * dpr, sw * dpr, sh * dpr, 0, 0, lens.width, lens.height);
     lens.style.left = Math.max(4, Math.min(vw - w - 4, ex - w / 2)) + "px"; lens.style.top = Math.max(4, Math.min(ey, B[10]!) - h - 36) + "px";
   };
   const tip = () => {
-    const B = inn.B, a = B[24]!, z = B[27]!, on = ms < 2 && ui.hasSelection && (ms > 0 || (bar.hidden && inn.th > 0 && tid < 0 && a >= 0 && z >= 0));
+    const B = inn.B, on = ms < 2 && ui.hasSelection && (ms > 0 || (bar.hidden && inn.th > 0 && tid < 0 && B[24]! >= 0 && B[27]! >= 0));
     if (menu.hidden === on) menu.style.display = (menu.hidden = !on) ? "none" : "";
-    if (!on || !(ms || a || z)) return;
-    const w = menu.offsetWidth, h = menu.offsetHeight, x = ms ? mx : ((a ? B[22]! : B[25]!) + (z ? B[25]! : B[22]!) - w) / 2;
+    if (!on || !(ms || B[24] || B[27])) return;
+    const a = B[24]!, z = B[27]!, w = menu.offsetWidth, h = menu.offsetHeight, x = ms ? mx : ((a ? B[22]! : B[25]!) + (z ? B[25]! : B[22]!) - w) / 2;
     const y = ms ? my : a && B[23]! > h + 24 ? B[23]! - h - 20 : z ? B[26]! + z + 20 : B[23]! + a + 8;
     menu.style.left = Math.max(4, Math.min(vw - w - 4, x)) + "px"; menu.style.top = Math.max(4, Math.min(vh - h - 4, y)) + "px";
   };
@@ -397,15 +438,18 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     const t0 = P.now(), q = ui.frame(vw, vh, dpr, draw, t0);
     ren.render(vw, vh, dpr, opts.clearColor);
     // A selection dragged to the top or the bottom edge scrolls on into what is beyond it.
-    const py = inn.B[10]!, far = py < 40 ? py - 40 : py > vh - 40 ? py - vh + 40 : 0;
-    if (far && inn.dg < 0 && inn.dm && (ui.wheel(inn.B[9]!, py, far / 3) || onWheel?.(0, far / 3, 0))) inv();
-    // Hover what the frame moved under a still pointer; keep drawing while anything is in motion; otherwise come
-    // back when draw asked to (animate(ms)).
-    if (inn.h() || ui.animating) inv(); else if (inn.B[16]) wake = window.setTimeout(inv, inn.B[16] - t0);
-    look(); nest(); pin(); tip(); zoom();
-    // The mirror follows a tenth of a second after the frames. While something scrolls it waits for that to stop,
-    // up to a second: a list that draws its rows as they come would have every one of them moved in it each time.
-    if (moved && t0 - (asked ||= t0) < 900) { clearTimeout(due); due = 0; }
+    if (inn.dg === -2 && inn.dm) { const py = inn.B[10]!, far = py < 40 ? py - 40 : py > vh - 40 ? py - vh + 40 : 0; if (far && (ui.wheel(inn.B[9]!, py, far / 3) || onWheel?.(0, far / 3, 0))) inv(); }
+    // Keep drawing while anything is in motion; otherwise come back when draw asked to (animate(ms)).
+    if (ui.animating) inv(); else if (inn.B[16]) wake = window.setTimeout(inv, inn.B[16] - t0);
+    look(); pin(); tip(); zoom();
+    // The mirror follows a tenth of a second after the last frame. A pass goes through all that is drawn, which a
+    // long text would feel with each tenth of a second of an animation, of a search being typed, of a scroll: so
+    // while frames keep coming it waits, up to a second, and for as long as something is held or scrolled by the
+    // user (in the middle of a fling a pass is a frame or two lost on a phone). What a click or a key has changed
+    // does not wait (`asked` -1), so a screen reader says so at once, nor a focus the app has moved, nor what it said.
+    // (Counted in whole milliseconds: what runs once a frame is long in the browser's first compiler, where each fraction is allocated.)
+    const to = ui.focusedId && recs.get(ui.focusedId)?.e, ti = t0 | 0;
+    if (!inn.sy && (!ui.focusedId || document.activeElement === to) && (fr || tid >= 0 || inn.d || ti - rolled < 200 || ti - (asked ||= ti) < 900)) { clearTimeout(due); due = 0; }
     due ||= window.setTimeout(mirror, 100);
     onFrame?.(P.now() - t0, q);
   };
@@ -459,8 +503,9 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
         // Taps are counted here (a second one selects a word, a third the text): only Chrome counts a finger's for the page.
         tn = !fr && ts - tt < 400 && (tx - e.offsetX) ** 2 + (ty - e.offsetY) ** 2 < 900 ? tn + 1 : +!fr;
         tid = e.pointerId; tx = e.offsetX; ty = e.offsetY; tt = ts; vx = vy = 0; tdr = fr ? 1 : 0;
-        // A finger landing on a fling stops it and drags on, pressing nothing, like native scrolling.
-        if (fr) { cancelAnimationFrame(fr); fr = 0; return; }
+        // A finger landing on a fling stops it and drags on, pressing nothing, like native scrolling: unless it
+        // lands on the thumb, which it then holds.
+        if (fr) { cancelAnimationFrame(fr); fr = 0; ui.pointer(tx, ty, true); if (inn.dg !== -3) { ui.pointer(-1, -1, false); return; } inn.lf(); tdr = 0; }
       }
       else if (e.pointerId !== tid) return;
       else if (t === "m") {
@@ -489,9 +534,10 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     if (t === "l" || t === "c") { if (ui.pointer(-1, -1, false)) inv(); }
     else if (t === "m" || !e.button) {
       if (d) canvas.setPointerCapture(e.pointerId);
-      if (ui.pointer(e.offsetX, e.offsetY, d || (t === "m" && !!(e.buttons & 1)), d && e.shiftKey)) t === "u" && ui.clickedId ? (dirty = 1, renderNow()) : inv();
+      if (ui.pointer(e.offsetX, e.offsetY, d || (t === "m" && !!(e.buttons & 1)), d && e.shiftKey)) t === "u" && ui.clickedId ? (dirty = 1, asked = -1, renderNow()) : inv();
       else if (!touch) look();
       if (touch && d && inn.dh & 0xffff) hold = window.setTimeout(lift, inn.dh & 0xffff);
+      if (inn.dg === -3) tn = 0;   // on the thumb of what scrolls: no tap to count, whose second would select a word
       // A lifted finger hovers nothing, so hover styles don't stick after a tap.
       if (touch && t === "u" && (ui.pointer(-1, -1, false) || (tn > 1 && (ui.hitTest(e.offsetX, e.offsetY), inn.su(tn > 2 ? 2 : 1))))) inv();
     }
@@ -502,7 +548,7 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   // deltaMode 1/2 (lines/pages, e.g. Firefox) count 32 px per unit, so one notch moves ~3 rows everywhere.
   on<WheelEvent>("wheel", e => {
     const k = e.deltaMode ? 32 : 1, dy = e.deltaY * k;
-    if (ui.wheel(e.offsetX, e.offsetY, dy) || onWheel?.(e.deltaX * k, dy, ui.hoveredId, e)) { e.preventDefault(); inv(); }
+    if (ui.wheel(e.offsetX, e.offsetY, dy) || onWheel?.(e.deltaX * k, dy, ui.hoveredId, e)) { e.preventDefault(); rolled = P.now() | 0; inv(); }
   }, canvas, true);
   // Text selected on the canvas is the page's selection as far as the keyboard goes: a second and a third press
   // select the word and the whole text (and dragged on, more of those), Ctrl/Cmd+A everything, and Ctrl/Cmd+C
@@ -520,11 +566,11 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     if (opts.find !== false && (again || (cmd && k === "f"))) { bar.hidden = false; ask.focus(); if (again) seek(e.shiftKey ? -1 : 1); else ask.select(); e.preventDefault(); }
     if (typing()) return;
     if (cmd && k === "a") { ui.selectAll(); e.preventDefault(); }
-    if (onKeyDown?.(e, ui)) { e.preventDefault(); inv(); }
-    else if (dy && (over || ui.focusedId) && (ui.wheel(over ? B[9]! : vw / 2, over ? B[10]! : vh / 2, dy) || onWheel?.(0, dy, ui.hoveredId))) { e.preventDefault(); inv(); }
+    if (onKeyDown?.(e, ui)) { e.preventDefault(); asked = -1; inv(); }
+    else if (dy && (over || ui.focusedId) && (ui.wheel(over ? B[9]! : vw / 2, over ? B[10]! : vh / 2, dy) || onWheel?.(0, dy, ui.hoveredId))) { e.preventDefault(); rolled = P.now() | 0; inv(); }
   }, self, true);
   const own = (e: Event) => +((e.target as HTMLElement).dataset.k ?? 0);
-  on<Event>("click", e => { if (own(e) > 0 && (e.target as HTMLElement).role !== "slider") ui.click(own(e)); }, root);
+  on<Event>("click", e => { if (own(e) > 0 && (e.target as HTMLElement).role !== "slider") { asked = -1; ui.click(own(e)); } }, root);
   on<Event>("focusin", e => { ui.focusedId = own(e) > 0 ? own(e) : 0; }, root);
   on<Event>("focusout", e => { if (ui.focusedId === own(e)) ui.focusedId = 0; }, root);
   const calm = matchMedia("(prefers-reduced-motion: reduce)"), still = () => { ui.still = calm.matches; };

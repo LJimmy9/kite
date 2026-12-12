@@ -98,9 +98,11 @@ export class FrameTextWriter {
   }
   /** 1234567 → "1,234,567". For 0 … 4,294,967,295: like u32(), larger values wrap (use usdCompact for big totals). */
   u32Comma(val: number): this {
-    const v = val >>> 0, unit = v < 1e3 ? 1 : v < 1e6 ? 1e3 : v < 1e9 ? 1e6 : 1e9, head = (v / unit) >>> 0;
-    this.u32(head);
-    for (let rest = v - head * unit, u = unit / 1e3; u >= 1; u /= 1e3) { const group = (rest / u) >>> 0; this.w3(group); rest -= group * u; }
+    // (By remainders, so that no step has a fraction in it: code that has not run often allocates each one it computes.)
+    const v = val >>> 0, unit = v < 1e3 ? 1 : v < 1e6 ? 1e3 : v < 1e9 ? 1e6 : 1e9;
+    let rest = v % unit;
+    this.u32((v - rest) / unit);
+    for (let u = unit; u > 1; rest %= u) { u /= 1e3; this.w3((rest - rest % u) / u); }
     return this;
   }
   /** Dollars, compact: 6875 → "$6,875", 231000 → "$231.0K", 1250000 → "$1.25M", 1.5e9 → "$1.50B". */

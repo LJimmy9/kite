@@ -705,8 +705,11 @@ if (typeof document !== "undefined") {
     if (ui.pressedId || (ui.animating && performance.now() - asked < 500)) return;
     asked = 0;
     if (webgl && noGpu) { sw[3] = 1; toast(L.noGpu, 0); return app.invalidate(); }
-    const next = canvas.cloneNode() as HTMLCanvasElement, gl = !webgl;
-    app.destroy(); app = undefined; canvas.after(next);
+    change(canvas.cloneNode() as HTMLCanvasElement, !webgl);
+  };
+  // (A function of its own: what its catch holds on to is then made on a change, not by every call of swap, one a frame.)
+  const change = (next: HTMLCanvasElement, gl: boolean): void => {
+    app!.destroy(); app = undefined; canvas.after(next);
     start(next, gl).catch(() => { next.remove(); sw[3] = +webgl; toast(gl ? L.noGl : L.noGpu, 0); return start(canvas, webgl); });
   };
   start(canvas, false).catch((e: Error) => { document.body.textContent = `This demo needs WebGPU or WebGL2. ${e.message}`; });
