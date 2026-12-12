@@ -1,3 +1,4 @@
+import { Arena } from "@kite/mem";
 import { GL_FRAGMENT, GL_VERTEX, QUAD_BYTES, UNIFORM_BYTES, quadShader } from "./quad.ts";
 import { UI_INTERNAL, Ui, type UiOptions } from "./ui.ts";
 
@@ -112,7 +113,8 @@ function glRenderer(canvas: HTMLCanvasElement, ui: Ui): Renderer {
   gl.enableVertexAttribArray(1); gl.vertexAttribIPointer(1, 4, gl.UNSIGNED_INT, QUAD_BYTES, 16); gl.vertexAttribDivisor(1, 1);
   gl.bindTexture(T2, tex); gl.texParameteri(T2, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(T2, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
   gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-  let qB = -1, by = new Uint8Array(0), uArr = new Float32Array(4), upV = 0, lc = -1, lcc = 0;
+  let qB = -1, upV = 0, lc = -1, lcc = 0;
+  inn.un.fill(0);   // a second renderer for the same Ui (after a lost context) must send the view size again
   return {
     api: "webgl2",
     // Lost, the context can do nothing until the browser gives it back: that is when to make the renderer again.
@@ -121,16 +123,17 @@ function glRenderer(canvas: HTMLCanvasElement, ui: Ui): Renderer {
       inn.z(dpr);
       if (inn.V !== upV) {
         upV = inn.V;
-        if (inn.f.byteLength !== qB) { qB = inn.f.byteLength; gl.bufferData(AB, qB, gl.DYNAMIC_DRAW); by = new Uint8Array(inn.quadBuffer); uArr = new Float32Array(inn.quadBuffer, qB, 4); uArr.fill(0); }
+        if (inn.f.byteLength !== qB) gl.bufferData(AB, qB = inn.f.byteLength, gl.DYNAMIC_DRAW);
         const a = inn.a;
         if (a.cv) gl.texImage2D(T2, 0, gl.RGBA, a.w, a.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, a.cv);
       }
-      const vc = +(w !== uArr[0] || h !== uArr[1] || dpr !== uArr[2]);
-      if (vc) { uArr.set([w, h, dpr]); gl.viewport(0, 0, canvas.width, canvas.height); }
+      // The quads, and the uniforms with the clip rects after them, are sent from where they lie in the Ui's Arena.
+      const un = inn.un, by = inn.ar.bytes, vc = +(w !== un[0] || h !== un[1] || dpr !== un[2]);
+      if (vc) { un[0] = w; un[1] = h; un[2] = dpr; gl.viewport(0, 0, canvas.width, canvas.height); }
       const cn = inn.K;
-      if (vc || cn > 1 || lcc !== 1) { lcc = cn; const o = vc ? 0 : 16; gl.bufferSubData(UB, o, by, qB + o, (cn + vc) * 16); }
+      if (vc || cn > 1 || lcc !== 1) { lcc = cn; const o = vc ? 0 : 16; gl.bufferSubData(UB, o, by, un.byteOffset + o, (cn + vc) * 16); }
       const n = ui.quadCount;
-      if (n > 0) gl.bufferSubData(AB, 0, by, 0, n * QUAD_BYTES);
+      if (n > 0) gl.bufferSubData(AB, 0, by, inn.f.byteOffset, n * QUAD_BYTES);
       if (cc !== lc) { lc = cc; gl.clearColor((cc >>> 24) / 255, (cc >>> 16 & 255) / 255, (cc >>> 8 & 255) / 255, (cc & 255) / 255); }
       gl.clear(gl.COLOR_BUFFER_BIT);
       if (n > 0) gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
@@ -166,9 +169,9 @@ export async function createRenderer(canvas: HTMLCanvasElement, ui: Ui, api?: Re
   });
   const bgl = pipe.getBindGroupLayout(0), inn = ui[UI_INTERNAL];
   const mkB = (size: number, usage: number) => dev.createBuffer({ size, usage }), uBuf = mkB(UNIFORM_BYTES, 0x48);
-  let qB = inn.f.byteLength, qBuf = mkB(qB, 0x88), uArr = new Float32Array(inn.quadBuffer, qB, 4);
-  uArr.fill(0);   // a second renderer for the same Ui (after a lost device) must send the view size again
-  const wb = (b: GB, o: number, s: number, n: number) => q.writeBuffer(b, o, inn.quadBuffer, s, n);
+  let qB = inn.f.byteLength, qBuf = mkB(qB, 0x88);
+  inn.un.fill(0);   // a second renderer for the same Ui (after a lost device) must send the view size again
+  const wb = (b: GB, o: number, s: number, n: number) => q.writeBuffer(b, o, inn.ar.buffer, s, n);
   const clr = [0, 0, 0, 1];
   const att = { view: null as U, clearValue: clr, loadOp: "clear", storeOp: "store" }, pDesc = { colorAttachments: [att] }, cmds: [U] = [null];
   let tex: GT | null = null, bg: U = null, upV = 0, lc = -1, lcc = 0;
@@ -179,18 +182,18 @@ export async function createRenderer(canvas: HTMLCanvasElement, ui: Ui, api?: Re
       inn.z(dpr);
       if (inn.V !== upV) {
         upV = inn.V;
-        if (inn.f.byteLength !== qB) { qBuf.destroy(); qB = inn.f.byteLength; qBuf = mkB(qB, 0x88); uArr = new Float32Array(inn.quadBuffer, qB, 4); }
+        if (inn.f.byteLength !== qB) { qBuf.destroy(); qBuf = mkB(qB = inn.f.byteLength, 0x88); }
         const a = inn.a, sz: [number, number] = [a.w, a.h]; tex?.destroy();
         tex = dev.createTexture({ size: sz, format: "rgba8unorm", usage: 0x16 });
         if (a.cv) q.copyExternalImageToTexture({ source: a.cv }, { texture: tex }, sz);
         bg = dev.createBindGroup({ layout: bgl, entries: [uBuf, qBuf, 0].map((r, binding) => ({ binding, resource: r ? { buffer: r } : tex!.createView() })) });
       }
-      const vc = +(w !== uArr[0] || h !== uArr[1] || dpr !== uArr[2]);
-      if (vc) uArr.set([w, h, dpr]);
+      const un = inn.un, vc = +(w !== un[0] || h !== un[1] || dpr !== un[2]);
+      if (vc) { un[0] = w; un[1] = h; un[2] = dpr; }
       const cn = inn.K;
-      if (vc || cn > 1 || lcc !== 1) { lcc = cn; const o = vc ? 0 : 16; wb(uBuf, o, qB + o, (cn + vc) * 16); }
+      if (vc || cn > 1 || lcc !== 1) { lcc = cn; const o = vc ? 0 : 16; wb(uBuf, o, un.byteOffset + o, (cn + vc) * 16); }
       const n = ui.quadCount;
-      if (n > 0) wb(qBuf, 0, 0, n * QUAD_BYTES);
+      if (n > 0) wb(qBuf, 0, inn.f.byteOffset, n * QUAD_BYTES);
       if (cc !== lc) for (let i = 4, t = lc = cc; i--; t >>>= 8) clr[i] = (t & 255) / 255;
       att.view = ctx.getCurrentTexture().createView();
       const enc = dev.createCommandEncoder(), pass = enc.beginRenderPass(pDesc);
@@ -217,8 +220,11 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   // Focus on a button is the Ui's, which draws the ring; a click on one (Enter, Space, a screen reader's) clicks
   // the node. Each has a record: its element, key (the id; texts count down from -1), box, whether it is the
   // mirror's own, the name hash, state and pass it was last given, and the scroll container it is in.
-  type Rec = { e: HTMLElement; i: number; b: Float32Array; m: number; h: number; s: number; t: number; p: number };
-  const pins: Rec[] = [], recs = new Map<number, Rec>(), box = new Float32Array(4), root = document.createElement("div");
+  type Rec = { e: HTMLElement; i: number; bx: number; by: number; bw: number; bh: number; m: number; h: number; s: number; t: number; p: number };
+  const pins: Rec[] = [], recs = new Map<number, Rec>(), root = document.createElement("div");
+  // What the mirror keeps in numbers, in an Arena of its own (each is told of where it is used).
+  const [org, off, hv, box, up, into, cnt, down, hn] = Arena.fit((a) => [a.view(Float64Array, 32), a.view(Float64Array, 16), a.view(Float64Array, 6144), a.view(Float32Array, 4),
+    a.view(Int32Array, 16), a.view(Int32Array, 16), a.view(Int32Array, 17), a.view(Uint8Array, 16), a.view(Uint8Array, 16)] as const);
   // What ui.say() is given goes into `live`, which a screen reader reads out whenever its text changes. No press
   // reaches the mirror, so no finger or mouse selects in it; its texts can be selected all the same, because
   // Safari's find only steps through text that can (it goes by the prefixed property), and its buttons cannot.
@@ -226,7 +232,7 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   const glass = base + ";color:transparent;white-space:pre;letter-spacing:0;word-spacing:0;text-transform:none;text-indent:0;transform-origin:0 0;user-select:text;-webkit-user-select:text";
   let vw = 1, vh = 1, dpr = 1, dirty = 1, raf = 0, dead = 0, cur = "", wake = 0, due = 0, pass = 0, texts = 0, asked = 0, rolled = 0;
   const rec = (i: number, e: HTMLElement, css: string, m = 1): Rec => {
-    const r = { e, i, b: new Float32Array(4).fill(-1), m, h: -1, s: 0, t: 0, p: -1 };
+    const r = { e, i, bx: -1, by: -1, bw: -1, bh: -1, m, h: -1, s: 0, t: 0, p: -1 };
     if (css) e.style.cssText = css;
     if (m < 2) { if (m) e.dataset.k = "" + i; recs.get(i)?.e.remove(); recs.set(i, r); }
     return r;
@@ -236,13 +242,13 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   // scaled down, since a system font spaces its letters by their size: so it is as wide as what the canvas drew.
   // The DOM is touched only when one of those changed.
   const put = (r: Rec, on: boolean, f = -1) => {
-    const { e, b } = r, s = e.style, p = inn.a.fs[f], d = inn.a.d;
+    const e = r.e, s = e.style, p = inn.a.fs[f], d = inn.a.d, x = box[0]!, y = box[1]!, w = box[2]!, h = box[3]!, size = w !== r.bw || h !== r.bh;
     if (e.hidden === on) e.hidden = !on;
-    if (on && (box[0] !== b[0] || box[1] !== b[1] || box[2] !== b[2] || box[3] !== b[3])) {
-      s.left = box[0] + "px"; s.top = box[1] + "px";
-      if (!p) { s.width = box[2] + "px"; s.height = box[3] + "px"; }
-      else if (box[2] !== b[2] || box[3] !== b[3]) { s.font = `${p.style ?? "normal"} ${p.weight ?? 400} ${p.size * d}px/${box[3]! * d}px ${p.family}`; s.transform = `scale(${1 / d})`; }
-      b.set(box);
+    if (on && (size || x !== r.bx || y !== r.by)) {
+      s.left = x + "px"; s.top = y + "px";
+      if (!p) { s.width = w + "px"; s.height = h + "px"; }
+      else if (size) { s.font = `${p.style ?? "normal"} ${p.weight ?? 400} ${p.size * d}px/${h * d}px ${p.family}`; s.transform = `scale(${1 / d})`; }
+      r.bx = x; r.by = y; r.bw = w; r.bh = h;
     }
   };
   // A container that scrolls itself has an element in the mirror that scrolls as it does, with what is in it at its
@@ -255,7 +261,7 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   // paint the mirror that often: between two passes only what is pinned in it moves. `org` is what to add to a
   // place on the canvas for its place in container j, `off` the offset last given to the element (-1: none yet,
   // or lost on the way to another parent), and `up` the container whose element this one's is in.
-  const lays: Rec[] = [], ends: Rec[] = [], tail: (HTMLElement | null)[] = [], org = new Float64Array(32), off = new Float64Array(16), up = new Int8Array(16), into = new Int8Array(16), down = new Uint8Array(16);
+  const lays: Rec[] = [], ends: Rec[] = [], tail: (HTMLElement | null)[] = [];
   const nest = (now = 0) => {
     for (let j = 0; j < inn.sc; j++) {
       const q = inn.sl(j), B = inn.B, x = B[0]!, y = B[1]!, w = B[2]!, h = B[3]!, d = down[j] = B[4]!, far = B[5]!, at = inn.ss[j]![0]!, o = up[j] = q < 0 ? -1 : into[q]!;
@@ -287,14 +293,14 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
   // through them all. `cnt` counts what a pass has put into each container, `tin` is the last of those in its group,
   // and `held` what the group of the moment holds, with the box, the state and the font of each in `hv`: placed once
   // the group is full or something that is in none (a pinned element, a container) ends it (fill()).
-  const gr: Rec[][] = [], tin: (HTMLElement | null)[] = [], cnt = new Int32Array(17), hn = new Uint8Array(16), held: Rec[] = [], hv = new Float64Array(6144);
+  const gr: Rec[][] = [], tin: (HTMLElement | null)[] = [], held: Rec[] = [];
   const fill = (j: number) => {
     const n = hn[j]!, at = j << 6, g = gr[j]?.[(cnt[j + 1]! - 1) >> 6];
     let top = 1e9, end = -1e9;
     if (!n || !g) return;
     for (let i = 0, k = at * 6; i < n; i++, k += 6) if (hv[k + 4]) { top = Math.min(top, hv[k + 1]!); end = Math.max(end, hv[k + 1]! + hv[k + 3]!); }
     if (end < top) top = end = 0;
-    box[0] = 0; box[1] = top; box[2] = lays[j]!.b[2]!; box[3] = end - top; put(g, true);
+    box[0] = 0; box[1] = top; box[2] = lays[j]!.bw; box[3] = end - top; put(g, true);
     for (let i = 0, k = at * 6; i < n; i++, k += 6) { box[0] = hv[k]!; box[1] = hv[k + 1]! - top; box[2] = hv[k + 2]!; box[3] = hv[k + 3]!; put(held[at + i]!, hv[k + 4]! > 0, hv[k + 5]!); }
     hn[j] = 0;
   };
@@ -322,7 +328,7 @@ export async function mount(canvas: HTMLCanvasElement, opts: MountOptions): Prom
     let c = casts.get(k);
     if (!c) { casts.set(k, c = rec(0, document.createElement(tx ? "span" : "button"), tx ? glass : unseen, 2)); if (tx) { box[0] = box[1] = 0; box[2] = f + inn.a.d * 256; box[3] = B[6]!; put(c, true, f); } }
     const r = rec(key, c.e.cloneNode() as HTMLElement, "");
-    r.b[2] = c.b[2]!; r.b[3] = c.b[3]!;
+    r.bw = c.bw; r.bh = c.bh;
     return r;
   };
   const see = (no: number, id: number, st: number, hash: number) => {

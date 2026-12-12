@@ -21,6 +21,9 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "dependencies": {
+    "@kite/mem": "0.0.1"
+  },
   "scripts": {
     "test:alloc": "node --expose-gc scripts/test-alloc.ts",
     "typecheck": "tsc --noEmit --target ES2024 --module NodeNext --moduleResolution NodeNext --lib ES2024,DOM --strict --noUncheckedIndexedAccess --allowImportingTsExtensions --erasableSyntaxOnly --verbatimModuleSyntax --skipLibCheck --types node src/quad.ts src/font.ts src/ui.ts src/webgpu.ts src/index.ts scripts/test-alloc.ts"

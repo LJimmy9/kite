@@ -1,3 +1,5 @@
+import { Arena, alias } from "@kite/mem";
+
 /**
  * A font for the atlas. `size` and `lineHeight` are CSS pixels (lineHeight defaults to one derived from the font's
  * metrics); `weight` is the CSS numeric weight (default 400); `style: "italic"` selects the italic face.
@@ -28,7 +30,7 @@ export interface FontAtlas {
 }
 
 const { ceil: C, round: R, max: X, abs: A } = Math;
-const F = (k: number) => new Float32Array(k);
+const F32 = Float32Array, I32 = Int32Array;
 const [bL, bR, bA, bD] = "Left Right Ascent Descent".split(" ").map(k => "actualBoundingBox" + k as "actualBoundingBoxLeft") as [
   "actualBoundingBoxLeft", "actualBoundingBoxRight", "actualBoundingBoxAscent", "actualBoundingBoxDescent",
 ];
@@ -41,11 +43,12 @@ export const FontAtlas = {
   create(fs: readonly FontSpec[], dpr = 1, extras = ""): FontAtlas {
     const W = 1024, H = 2048, cv = typeof document < "u" ? document.createElement("canvas") : null;
     if (cv) { cv.width = W; cv.height = H; }
-    const ex = new Uint32Array([...new Set("−·" + extras)].map(c => c.codePointAt(0)!).filter(c => c >= 128));
-    const n = fs.length, st = 128 + ex.length;
-    const lh = F(n), fSh = new Uint8Array(n), kB = new Int32Array(n), fo = new Int32Array(n);
-    const adv = F(n * st);
-    let kA = F(0);
+    const xc = [...new Set("−·" + extras)].map(c => c.codePointAt(0)!).filter(c => c >= 128), n = fs.length, st = 128 + xc.length;
+    // What is as long as the fonts and characters are many, in an Arena of its own; the glyphs and the kerning, which
+    // rb() makes for a device pixel ratio, each in another. (ap: each font's baseline in its line.)
+    const [lh, ap, adv, kB, fo, ex, fSh] = Arena.fit(a => [a.view(F32, n), a.view(F32, n), a.view(F32, n * st), a.view(I32, n), a.view(I32, n), a.view(Uint32Array, xc.length), a.view(Uint8Array, n)] as const);
+    let kA = lh;
+    ex.set(xc);
 
     const dc = (b: Uint8Array, i: number, e: number): number => {
       const a = b[i]!, m = a < 224 ? 2 : a < 240 ? 3 : 4;
@@ -72,18 +75,18 @@ export const FontAtlas = {
 
     const self: FontAtlas = {
       stride: st, lh, sh: fSh, kernBase: kB, fo, fs, xs: extras, mx: "", lo: 0,
-      cv, w: cv ? W : 1, advances: adv, g: kA, gu: fo, kern: kA, h: 1, d: 0, id: 1, dc, mi,
+      cv, w: cv ? W : 1, advances: adv, g: lh, gu: fo, kern: lh, h: 1, d: 0, id: 1, dc, mi,
       rb(d: number) {
         const inv = 1 / d; self.d = d; self.id = inv;
         let tot = 0, pN = 0, px = 1, py = 1, rh = 0, fb = 0, lost = 0;
         // 4 subpixel phases for small text below 2×; at 2× and up a device pixel is fine enough, and the atlas 4× smaller.
         for (let f = 0; f < n; f++) tot += (st << (fSh[f] = cv && d < 2 && fs[f]!.size * d <= 36 ? 2 : 0)) << 3;
-        const g = self.g = F(tot), gu = self.gu = new Int32Array(g.buffer), ctx = cv?.getContext("2d", { alpha: false });
+        const g = self.g = Arena.fit(a => a.view(F32, tot)), gu = self.gu = alias(I32, g), ctx = cv?.getContext("2d", { alpha: false });
         if (ctx) { ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H); ctx.fillStyle = "#fff"; }
         const M = (s: string) => ctx!.measureText(s), sF = (s: FontSpec) => (ctx!.font = `${s.style ?? "normal"} ${s.weight ?? 400} ${s.size * d}px ${s.family}`);
         const refs: Record<string, number> = {}, fk = (s: FontSpec) => (s.style ?? "") + (s.weight ?? 400) + s.family;
         // Rasterizes characters [from, to) of font f (whose canvas font is set) at its record base and baseline ap[f].
-        const ap = F(n), ras = (f: number, from: number, to: number): void => {
+        const ras = (f: number, from: number, to: number): void => {
           const sh = fSh[f]!, ph = 1 << sh, ab = f * st, fb = fo[f]!, aPx = ap[f]!;
           for (let i = from; i < to; i++) {
             const cp = i < 128 ? i : ex[i - 128]!, ch = String.fromCodePoint(cp), m = M(ch), mw = m.width;
@@ -132,7 +135,7 @@ export const FontAtlas = {
         self.lo = lost;
         if (lost) console.warn(`kite: font atlas full at devicePixelRatio ${d}; ${lost} glyphs won't draw. Use fewer or smaller fonts.`);
         const hh = X(64, (py + rh + 64) & ~63); self.h = hh > H ? H : hh;
-        self.kern = kA = F(pN * 9216);
+        self.kern = kA = Arena.fit(a => a.view(F32, pN * 9216));
         if (pN) {
           for (const k in refs) {
             const rf = refs[k]!, ab = rf * st, kb = kB[rf]!; sF(fs[rf]!);

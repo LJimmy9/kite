@@ -1,10 +1,10 @@
 // Steady-state allocation-free TypeScript memory primitives (zero Node/DOM dependencies).
 
 export {
-  Arena, PAGE_SIZE,
+  Arena, PAGE_SIZE, alias,
   type History, type Slot, type TypedArray, type TypedArrayCtor,
 } from "./arena.ts";
-export { ByteRing, IndexList, NumList, sortByKey, sortU32 } from "./collections.ts";
+export { ByteRing, IndexList, KeyMap, NumList, sortByKey, sortU32 } from "./collections.ts";
 export {
   defineStruct, defineTable, f32, f64, i32, str, text, u16, u32, u8,
   type Field, type ListControl, type MultiRowView, type NumericKind, type PoolControl, type PoolOf,

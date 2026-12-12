@@ -9,6 +9,7 @@ export type TypedArray = Uint8Array | Uint16Array | Uint32Array | Int32Array | F
 export type TypedArrayCtor<T extends TypedArray = TypedArray> = {
   readonly BYTES_PER_ELEMENT: number;
   new (buffer: ArrayBuffer, byteOffset: number, length: number): T;
+  new (length: number): T;
 };
 /** A one-element typed array holding a single number at index 0. */
 export type Slot<T extends TypedArray> = T & { 0: number };
@@ -28,6 +29,13 @@ export interface History {
   /** Forgets all steps and records the current bytes as the starting point. */
   reset(): void;
 }
+
+/**
+ * The bytes of `of` as a `Type`: a second view of what an Arena has given out, for records that hold numbers of two
+ * kinds side by side (floats at some places, integers at others).
+ */
+export const alias = <T extends TypedArray>(Type: TypedArrayCtor<T>, of: TypedArray): T =>
+  new Type(of.buffer as ArrayBuffer, of.byteOffset, of.byteLength / Type.BYTES_PER_ELEMENT);
 
 export const chk = (ok: boolean): void => { if (!ok) throw RangeError(); };
 export const pos = (n: number): void => chk(Number.isInteger(n) && n > 0);
@@ -67,32 +75,45 @@ export class Arena {
   private declare used: number;
   private declare isSealed: boolean;
   private declare persistent: Uint8Array;
+  /** Only being measured (fit()): nothing is too much, and each view is given bytes of its own. */
+  private declare dry: boolean;
 
   /** Creates an Arena of `pages` × PAGE_SIZE bytes, or wraps (hydrates) an existing page-sized buffer. */
   constructor(pagesOrBuffer: number | ArrayBuffer) {
     let buffer: ArrayBuffer;
     if (typeof pagesOrBuffer === "number") { pos(pagesOrBuffer); buffer = new ArrayBuffer(pagesOrBuffer * PAGE_SIZE); }
     else { buffer = pagesOrBuffer; chk(buffer.byteLength > 0 && !(buffer.byteLength & (PAGE_SIZE - 1))); }
-    this.used = 0; this.isSealed = false;
+    this.used = 0; this.isSealed = this.dry = false;
     this.bytes = this.persistent = new Uint8Array((this.buffer = buffer));
   }
   get byteLength(): number { return this.bytes.length; }
   get usedBytes(): number { return this.used; }
   get persistentBytes(): number { return this.persistent.length; }
   get sealed(): boolean { return this.isSealed; }
+  /**
+   * Runs `carve` on an Arena exactly as large (to the page) as what it takes from it, seals that, and returns what
+   * `carve` returned. `carve` runs twice, the first time only to be measured, with views that are then thrown away:
+   * have it do nothing but allocate. No page count to work out by hand; and what is outgrown at runtime is carved
+   * anew, larger, and the old bytes copied in.
+   */
+  static fit<T>(carve: (arena: Arena) => T): T {
+    const dry = new Arena(1); dry.dry = true; carve(dry);
+    const arena = new Arena(Math.ceil(dry.used / PAGE_SIZE) || 1), out = carve(arena);
+    return arena.seal(), out;
+  }
 
   /** Reserves `byteLength` bytes aligned to `align` and returns their byte offset. Throws once sealed or full. */
   alloc(byteLength: number, align = 4): number {
     if (this.isSealed) throw Error("Arena is sealed: allocate everything before seal()");
     const offset = (this.used + align - 1) & ~(align - 1), end = offset + byteLength;
-    if (end > this.bytes.length) throw Error(`Arena exhausted: need ${end} bytes of ${this.bytes.length}`);
+    if (end > this.bytes.length && !this.dry) throw Error(`Arena exhausted: need ${end} bytes of ${this.bytes.length}`);
     this.used = end;
     return offset;
   }
   /** A new `Type` view of `length` elements (aligned to its element size unless `align` is given). */
   view<T extends TypedArray>(Type: TypedArrayCtor<T>, length: number, align?: number): T {
-    const size = Type.BYTES_PER_ELEMENT;
-    return new Type(this.buffer, this.alloc(length * size, align ?? size), length);
+    const size = Type.BYTES_PER_ELEMENT, at = this.alloc(length * size, align ?? size);
+    return this.dry ? new Type(length) : new Type(this.buffer, at, length);
   }
   /** A one-element view, optionally set to `initial` (leave it undefined when hydrating). */
   slot<T extends TypedArray>(Type: TypedArrayCtor<T>, initial?: number): Slot<T> {
@@ -101,7 +122,7 @@ export class Arena {
     return view as Slot<T>;
   }
   /** Marks everything allocated so far as persistent: the bytes save(), load() and history() cover. */
-  markPersistent(): void { this.persistent = new Uint8Array(this.buffer, 0, this.alloc(0, 1)); }
+  markPersistent(): void { const n = this.alloc(0, 1); if (!this.dry) this.persistent = new Uint8Array(this.buffer, 0, n); }
   seal(): void { this.isSealed = true; }
   /** Copies the persistent bytes into `target`. */
   save(target: Uint8Array): void { chk(target.length >= this.persistent.length); target.set(this.persistent); }

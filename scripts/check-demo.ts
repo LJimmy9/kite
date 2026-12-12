@@ -303,7 +303,7 @@ try {
   await wheel(page, 200, 400, 300); await settle();
   await shot("9-narrow");
   // The last quad drawn, rounded: after a scroll, for a second, the thumb at the far edge that shows how far it went.
-  const lastQuad = (): Promise<number[]> => js(`(() => { const u = app.ui, f = new Float32Array(u[Object.getOwnPropertySymbols(u)[0]].quadBuffer, 0, u.quadCount * 8); return [...f.subarray(-8, -4)].map(Math.round); })()`);
+  const lastQuad = (): Promise<number[]> => js(`(() => { const u = app.ui, f = u[Object.getOwnPropertySymbols(u)[0]].f.subarray(0, u.quadCount * 8); return [...f.subarray(-8, -4)].map(Math.round); })()`);
   const moved = await rect(ID.song + 1), thumb = await lastQuad(); await sleep(1100); const later = await lastQuad();
   check((!!moved && (await rect(ID.toggle)) === null || (await rect(ID.toggle))![1]! < top0) && thumb[0] === 415 && thumb[2] === 3 && thumb[3]! > 24 && thumb[3]! < 760 && (later[0] !== 415 || later[2] !== 3),
     `narrow: one column, and the wheel scrolls it, with a thumb at the edge for a second (${thumb[3]} px long at ${thumb[1]})`);

@@ -586,7 +586,7 @@ maxQuads?: number
 rootStyle?: Style
 ```
 
-Starting capacities: nodes (each row/col/text/button/bar is one; default 256) and quads (each glyph and painted box is one; default 2048). Both grow on demand (allocating once), so size them for your largest frame to keep steady state allocation-free. Clip containers are capped at 256 per frame; further `clip` styles are ignored.
+Starting capacities: nodes (each row/col/text/button/bar is one; default 256) and quads (each glyph and painted box is one; default 2048). All a Ui holds is carved out of one `@kite/mem` Arena. A frame that has no room in it is built again in a larger one (allocating once), so size them for your largest frame to keep steady state allocation-free. Clip containers are capped at 256 per frame; further `clip` styles are ignored.
 
 #### selection, focusRing, scrollbar
 
@@ -796,26 +796,6 @@ function setFonts(ui: Ui, fonts: readonly FontSpec[], extraChars?: string): void
 
 Replaces the Ui's fonts at runtime, e.g. `setFonts(ui, base.map(f => ({ ...f, size: f.size * scale })))` to scale text. Rebuilds the font atlas (milliseconds per font), so call it on a change, not every frame, then redraw. Styles keep their font indexes. `extraChars` defaults to the characters the atlas has already.
 
-### ByteColumn
-
-Text stored per row, such as
-
-```ts
-interface ByteColumn {
-  readonly data: Uint8Array;
-  offset(row: number): number;
-  length(row: number): number;
-}
-```
-
-### Bytes
-
-```ts
-type Bytes = Uint8Array | { readonly data: Uint8Array; readonly length: number; readonly offset?: number }
-```
-
-UTF-8 text without a JS string: a whole Uint8Array, or `length` bytes of `data` starting at `offset` (default 0).
-
 ### Flags
 
 ```ts
@@ -891,6 +871,14 @@ constructor(pagesOrBuffer: number | ArrayBuffer)
 ```
 
 Creates an Arena of `pages` × PAGE_SIZE bytes, or wraps (hydrates) an existing page-sized buffer.
+
+#### fit
+
+```ts
+static fit<T>(carve: (arena: Arena) => T): T
+```
+
+Runs `carve` on an Arena exactly as large (to the page) as what it takes from it, seals that, and returns what `carve` returned. `carve` runs twice, the first time only to be measured, with views that are then thrown away: have it do nothing but allocate. No page count to work out by hand; and what is outgrown at runtime is carved anew, larger, and the old bytes copied in.
 
 #### alloc
 
@@ -1058,6 +1046,14 @@ const PAGE_SIZE = 4096
 
 Arena sizes are whole pages of this many bytes.
 
+### alias
+
+```ts
+const alias = <T extends TypedArray>(Type: TypedArrayCtor<T>, of: TypedArray): T => new Type(of.buffer as ArrayBuffer, of.byteOffset, of.byteLength / Type.BYTES_PER_ELEMENT)
+```
+
+The bytes of `of` as a `Type`: a second view of what an Arena has given out, for records that hold numbers of two kinds side by side (floats at some places, integers at others).
+
 ### History
 
 Undo/redo over the Arena's persistent bytes (everything allocated before markPersistent()).
@@ -1142,6 +1138,53 @@ Sorts the items by `k[item]`, e.g. a table column (see sortByKey: not stable).
 
 ```ts
 constructor(arena: Arena, cap: number, hyd = false)
+```
+
+### KeyMap
+
+Whole-number keys (0 … 2^31 - 2), each with `width` Float64 values of its own, in an Arena: a hash table of a fixed `capacity` (a power of two), which takes keys until three quarters of it are in use. A key's values are `width` numbers of `values` from where find() says, and stay there until a key is removed, which may move others.
+
+#### find
+
+```ts
+find(key: number, add = false): number
+```
+
+Where `key`'s values start in `values`, or -1 if it is not here. With `add`, a key that is not here is added, its values 0, and -1 says there was no room for it.
+
+#### remove
+
+```ts
+remove(key: number): boolean
+```
+
+Removes `key`; false if it was not here.
+
+#### retain
+
+```ts
+retain(keep: (at: number) => boolean): void
+```
+
+Keeps only the keys `keep` accepts, given where each one's values start: a filter in place, which may ask about a key twice.
+
+#### copyTo
+
+```ts
+copyTo(to: KeyMap): void
+```
+
+Adds every key here, with its values, to `to`, which has room for them: a larger map, to grow into.
+
+#### Also
+
+```ts
+values: Float64Array
+width: number
+constructor(arena: Arena, capacity: number, width = 1, hyd = false)
+get length(): number
+get capacity(): number
+clear(): void
 ```
 
 ### NumList
@@ -1677,7 +1720,7 @@ interface ByteColumn {
 type Bytes = Uint8Array | { readonly data: Uint8Array; readonly length: number; readonly offset?: number }
 ```
 
-UTF-8 text without a JS string: a whole Uint8Array, or `length` bytes of `data` starting at `offset` (default 0). FixedString and FrameTextWriter (after end()) are Bytes.
+UTF-8 text without a JS string: a whole Uint8Array, or `length` bytes of `data` starting at `offset` (default 0). FixedString and FrameTextWriter (after end()) are Bytes, and so is any object of this shape: what `@kite/gpu` takes as text.
 
 ### FrameTextWriter
 

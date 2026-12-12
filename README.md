@@ -8,7 +8,8 @@ of yours. In steady state the garbage collector has nothing to collect, so frame
 - **`@kite/gpu`**: the UI. Layout, text, scrolling, hit-testing, springs and layout animation, drag to reorder, and
   touch (tap, swipe to scroll with momentum, hold, sweep) on one `<canvas>`, on desktop and on phones.
 - **`@kite/mem`**: the memory. Typed views and struct-of-arrays tables carved once at startup out of a single
-  sealed `ArrayBuffer` arena, with text, number formatting and undo history that don't allocate either.
+  sealed `ArrayBuffer` arena, with text, number formatting and undo history that don't allocate either. The UI is
+  built on it: all a `Ui` holds is carved out of one arena.
 - **WebGPU, with a WebGL2 fallback.** `mount` draws with WebGPU where the browser has it and with WebGL2 where it
   doesn't: the same quads, the same shader and the same picture, with nothing to configure.
 - **No runtime dependencies.**
@@ -20,14 +21,17 @@ of yours. In steady state the garbage collector has nothing to collect, so frame
   comments in the source by `npm run api`.
 
 Zero Node/OS imports in `packages/mem/src/` — runs identically in Node 24+, browsers, and Web Workers.
-`packages/mem` and `packages/gpu` have **zero dependencies on each other** and interoperate via two structural UTF-8 types that both declare:
-`Bytes` (`Uint8Array | { data, length, offset? }` — a `FixedString`, or a `FrameTextWriter` after `end()`) and `ByteColumn` (`{ data, offset(row), length(row) }` — a `TextColumn`).
+`packages/gpu` is built on `packages/mem`, and on nothing else. Every buffer it has is carved out of an `Arena`: all
+of a `Ui` out of one, and what a frame outgrows is carved anew, larger (`Arena.fit`). Its springs and glides are in a
+`KeyMap`. Its text is mem's `Bytes` (`Uint8Array | { data, length, offset? }` — a `FixedString`, or a
+`FrameTextWriter` after `end()`) and `ByteColumn` (`{ data, offset(row), length(row) }` — a `TextColumn`), read with
+mem's codecs.
 The Ui never takes JS strings: make text with `labels()`, `staticBytes()` or `fmt` from `@kite/mem`.
 
 ## Workspace Layout
 
-- **`packages/mem`** (`@kite/mem`): Standalone allocation-free memory & data primitives (`Arena`, `History`, `defineStruct`, `defineTable` (with `.pool()` for rows added and removed at runtime, and `.list()` for rows used like an array of objects), `FixedString`, `FrameTextWriter`, `TextHeap`, `IndexList`, `NumList`, `ByteRing`, `sortU32`, `sortByKey`, `staticBytes`, `labels`, `decodeUtf8`, `encodeUtf8Into`, `fmt`). Each package's `scripts/test-alloc.ts` verifies zero steady-state allocation with V8.
-- **`packages/gpu`** (`@kite/gpu`): Standalone allocation-free immediate-mode UI for WebGPU, with a WebGL2 fallback (`Ui`, `style`, `styles`, `createRenderer`, `mount`, `FIT`/`GROW`/`START`/`CENTER`/`END`/`STRETCH`/`BETWEEN`/`DISABLED`/`SELECTED`/`AUTO`) — flat typed style bank, 2-pass flex layout, direct UTF-8 4-phase ClearType glyph emission, shadows and gradients, springs and layout animation without animation state ([Motion](#motion)), 1 instanced draw call when dirty, `0` frames/sec when idle. `Ui.frame()` throws if a draw leaves a `row()`/`col()` open or calls `end()` too often.
+- **`packages/mem`** (`@kite/mem`): Standalone allocation-free memory & data primitives (`Arena`, `History`, `defineStruct`, `defineTable` (with `.pool()` for rows added and removed at runtime, and `.list()` for rows used like an array of objects), `FixedString`, `FrameTextWriter`, `TextHeap`, `IndexList`, `NumList`, `KeyMap`, `ByteRing`, `sortU32`, `sortByKey`, `alias`, `staticBytes`, `labels`, `decodeUtf8`, `encodeUtf8Into`, `fmt`). Each package's `scripts/test-alloc.ts` verifies zero steady-state allocation with V8.
+- **`packages/gpu`** (`@kite/gpu`): Allocation-free immediate-mode UI for WebGPU, with a WebGL2 fallback, built on `@kite/mem` (`Ui`, `style`, `styles`, `createRenderer`, `mount`, `FIT`/`GROW`/`START`/`CENTER`/`END`/`STRETCH`/`BETWEEN`/`DISABLED`/`SELECTED`/`AUTO`) — flat typed style bank, 2-pass flex layout, direct UTF-8 4-phase ClearType glyph emission, shadows and gradients, springs and layout animation without animation state ([Motion](#motion)), 1 instanced draw call when dirty, `0` frames/sec when idle. `Ui.frame()` throws if a draw leaves a `row()`/`col()` open or calls `end()` too often.
 - **`demo/`** and **`demo.html`**: three tabs on one canvas, in about 710 lines, `demo/demo.ts`, laid out for a desktop window and for a phone. **API** is [`API.md`](API.md) as the page holds it, drawn as markdown (headings, paragraphs with `code` and links, fenced code in colours) with a search field that leaves the entries that say a word; all of it is selected, copied and found (Ctrl/Cmd+F) as one text. **Table** is 100,000 orders in typed-array columns, sorted by a click on a heading (`sortByKey()`), of which a frame draws the rows in view. **Widgets** is five small UIs (switches and checkboxes that set in one sweep, a form with a text field, a select, a slider and radios, a drag-to-reorder list, an animated chart, confetti, toasts and a bottom sheet). The address names the tab (`#api`, `#table`, `#widgets`). `npm run demo` packs it with the library into the one standalone file `demo.html`: open it in any current browser. Its fourth switch changes renderer, WebGPU or WebGL2, on the running page. Its source is the page's source.
 - **`scripts/`**: `build-demo.ts`; `build-api.ts` writes `API.md` from the exported declarations and their doc comments, with the TypeScript compiler; `check-demo.ts` drives `demo.html` in headless Chrome over the DevTools Protocol (frames, idle, input, allocations); `heap-profile.ts` finds what allocates in a Node process through the inspector; `metrics.ts` counts lines and branches; `cdp.ts` is the dependency-free protocol client they share.
 
@@ -357,7 +361,9 @@ for (let id = todos.first(), next = 0; id >= 0; id = next) {
 For rows kept in order by position, the way an array of objects is, use `list()`: rows are 0 … length-1, and
 `push`, `insertAt`, `removeAt`, `sortBy` (stable) and `retain` (an in-place filter) shift the columns, text included.
 `NumList` does the same for a list of numbers, and `IndexList` is a `NumList` of row indexes that also sorts them
-by a column (`sortByKey`). All return -1 or false when full instead of growing.
+by a column (`sortByKey`). `KeyMap` keeps a few numbers for each of a set of whole-number keys: a hash table, in
+which `find(key, true)` adds a key that is new and `retain()` drops the ones a filter rejects (the Ui keeps its
+springs and glides in one). All return -1 or false when full instead of growing.
 
 ```ts
 const Items = defineTable({ score: i32(), name: text() });
@@ -366,6 +372,18 @@ const r = items.push();                           // -1 when full
 items.score[r] = 42; items.name.set(r, "Ada");
 items.sortBy((a, b) => items.score[b]! - items.score[a]!);
 items.retain((row) => items.score[row]! > 0);
+```
+
+**An Arena as large as what is carved, and memory that is outgrown.** `Arena.fit(carve)` runs `carve` twice, the
+first time only to measure it, and returns what it returned, carved out of a sealed Arena of exactly that size: no
+page count to work out. It is also how memory grows here. Nothing is extended in place: what is outgrown is carved
+anew, larger, and the old bytes copied in (`newView.set(oldView)`), at a moment when nothing holds a view of the
+old Arena. A `Ui` does so for itself: a frame that has no room in its Arena is built again in a larger one, as a
+frame is drawn again after a click. `alias(Type, view)` gives a second view of the same bytes, for records that hold
+floats at some places and integers at others.
+
+```ts
+const state = Arena.fit((arena) => ({ arena, rows: Rows.alloc(arena, 100_000), order: new IndexList(arena, 100_000) }));
 ```
 
 **Free positioning and layers.** `ui.place(x, y)` takes the open row or col out of its parent's layout and puts it
@@ -497,6 +515,8 @@ appear there (`app.pin(textarea, caretId)`). For on-screen keyboards, see below.
 
 - **Init once, then seal.** All buffers, slots, strings, and tables are allocated
   from an `Arena` at startup, then `arena.seal()` forbids further allocation.
+- **Nothing grows in place.** What is outgrown is carved anew in a larger `Arena` and copied, where no view of the
+  old one is held. The Ui follows the same rules: one sealed `Arena`, and a frame that outgrows it is built again.
 - **All mutable state lives in the `ArrayBuffer`.** Counters and scalars live in
   arena-backed TypedArray headers/slots, so the entire state is snapshot-, restore-,
   and Worker-transfer-ready.

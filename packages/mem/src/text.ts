@@ -8,8 +8,8 @@ const D2 = /* @__PURE__ */ (() => { const t = new Uint8Array(200); for (let i = 
 
 /**
  * UTF-8 text without a JS string: a whole Uint8Array, or `length` bytes of `data` starting at `offset` (default 0).
- * FixedString and FrameTextWriter (after end()) are Bytes. @kite/gpu declares the same shape, so the packages
- * interoperate without depending on each other.
+ * FixedString and FrameTextWriter (after end()) are Bytes, and so is any object of this shape: what `@kite/gpu`
+ * takes as text.
  */
 export type Bytes = Uint8Array | { readonly data: Uint8Array; readonly length: number; readonly offset?: number };
 /** Text stored per row, such as a TextColumn: row `r` is `length(r)` bytes of `data` starting at `offset(r)`. */

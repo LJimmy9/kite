@@ -13,9 +13,11 @@ import {
   FixedString,
   FrameTextWriter,
   IndexList,
+  KeyMap,
   NumList,
   PAGE_SIZE,
   TextHeap,
+  alias,
   decodeUtf8,
   defineStruct,
   defineTable,
@@ -709,6 +711,51 @@ function verifyApiCorrectness(): void {
   assert.equal(numText(2.999, 2), "3"); assert.equal(numText(1.005, 0), "1");
   nw.reset(); nw.begin().str("café ").str("★").end();
   assert.equal(decodeUtf8(nw.data, nw.offset, nw.length), "café ★");
+
+  // alias: the same bytes as another type. Arena.fit: as large as what is carved, measured by a first run.
+  const mixed = new Arena(1), asF = mixed.view(Float32Array, 6), asI = alias(Int32Array, asF);
+  asF[1] = 1; asI[2] = 7;
+  assert.deepEqual([asI.length, asI.byteOffset, asI[1], asI[2], asF[1], mixed.usedBytes], [6, asF.byteOffset, 0x3f800000, 7, 1, 24]);
+  let carved = 0;
+  const fitted = Arena.fit((a) => {
+    carved++;
+    const head = a.slot(Uint32Array, 9), list = new NumList(a, Float64Array, 1000); a.markPersistent();
+    return { a, head, list, text: new TextHeap(a, 16, 5000), keys: new KeyMap(a, 64, 2), rows: defineTable({ n: i32(7), title: text() }).alloc(a, 10) };
+  });
+  assert.ok(fitted.rows.title.set(3, "carved") && fitted.rows.title.decode(3) === "carved" && fitted.rows.n[9] === 7, "a table carved in it");
+  assert.equal(carved, 2, "once to be measured, once for real");
+  assert.deepEqual([fitted.a.byteLength, fitted.a.sealed, fitted.head[0], fitted.list.capacity, fitted.a.persistentBytes], [Math.ceil(fitted.a.usedBytes / PAGE_SIZE) * PAGE_SIZE, true, 9, 1000, 8008]);
+  assert.ok(fitted.a.usedBytes > 3 * PAGE_SIZE && fitted.list.items.buffer === fitted.a.buffer && fitted.rows.n.buffer === fitted.a.buffer);
+  assert.throws(() => fitted.a.view(Uint8Array, 1), /sealed/);
+  assert.equal(Arena.fit((a) => a).byteLength, PAGE_SIZE, "nothing carved: a page");
+
+  // KeyMap: keys with values of their own, against a Map
+  const km = new KeyMap(new Arena(2), 64, 3), model = new Map<number, number>();
+  assert.deepEqual([km.capacity, km.length, km.width, km.find(5)], [64, 0, 3, -1]);
+  let seed = 7;
+  const rnd = (n: number): number => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0) % n;
+  const same = (): void => {
+    assert.equal(km.length, model.size);
+    for (const [key, val] of model) { const at = km.find(key); assert.ok(at >= 0 && at % 3 === 0, `key ${key}`); assert.deepEqual([km.values[at], km.values[at + 2]], [val, -val]); }
+  };
+  for (let step = 0; step < 4000; step++) {
+    // Keys that collide (multiples of 64 hash alike in their low bits) among keys that do not.
+    const key = rnd(3) ? rnd(40) * 64 : rnd(2 ** 31 - 1), at = km.find(key, rnd(4) > 0);
+    if (at >= 0) { if (!model.has(key)) assert.deepEqual([km.values[at], km.values[at + 1], km.values[at + 2]], [0, 0, 0], "a new key's values are 0"); km.values[at] = step; km.values[at + 2] = -step; model.set(key, step); }
+    else assert.ok(!model.has(key));
+    if (model.size === 48) assert.equal(km.find(2 ** 30 + step, true), -1, "three quarters in use: no room");
+    if (model.size && rnd(3) === 0) { const gone = [...model.keys()][rnd(model.size)]!; assert.equal(km.remove(gone), true); model.delete(gone); assert.equal(km.remove(gone), false); }
+    if (step % 97 === 0) { km.retain((o) => km.values[o]! % 2 === 0); for (const [key, val] of model) if (val % 2) model.delete(key); }
+    if (step % 50 === 0) same();
+  }
+  same();
+  const kmBig = new KeyMap(new Arena(2), 128, 3); km.copyTo(kmBig);
+  assert.equal(kmBig.length, model.size);
+  for (const [key, val] of model) assert.equal(kmBig.values[kmBig.find(key)], val);
+  km.clear(); assert.deepEqual([km.length, km.find(0), km.find(-1, true), km.remove(-1), km.length], [0, -1, -1, false, 0], "and -1 is no key");
+  assert.throws(() => new KeyMap(new Arena(1), 48), RangeError, "a capacity that is no power of two");
+  assert.throws(() => kmBig.copyTo(new KeyMap(new Arena(1), 8, 3)), RangeError, "no room to copy into");
+
   console.log("PASS API correctness, alignment, prefix-history, schema, pool, text-heap, view, and hydration checks\n");
 }
 
@@ -923,6 +970,7 @@ async function main(): Promise<void> {
   const byPriority = (a: number, b: number): number => benchRows.priority[a]! - benchRows.priority[b]!;
   const keepOpen = (r: number): boolean => benchRows.done[r] === 0;
   const keepEven = (v: number): boolean => (v & 1) === 0;
+  const benchKeys = new KeyMap(new Arena(1), 64, 2), keepLow = (at: number): boolean => benchKeys.values[at]! < 16;
   const numWriter = new FrameTextWriter(new Arena(1), 4096);
   const writerTitle = "Café ★ kite";
   let listSink = 0;
@@ -1088,6 +1136,19 @@ async function main(): Promise<void> {
           benchNums.retain(keepEven);
           benchNums.removeAt(0);
           listSink += benchNums.length + benchNums.indexOf(8);
+        }
+      },
+    },
+    {
+      name: "KeyMap find/add/retain/remove",
+      expectZeroAlloc: true,
+      runLoop: (iters) => {
+        for (let iter = 0; iter < iters; iter++) {
+          for (let k = 0; k < 32; k++) { const at = benchKeys.find((iter + k) * 37, true); if (at >= 0) benchKeys.values[at] = k; }
+          benchKeys.retain(keepLow);
+          benchKeys.remove((iter + 3) * 37);
+          listSink += benchKeys.length + benchKeys.find(iter * 37);
+          if (benchKeys.length > 40) benchKeys.clear();
         }
       },
     },

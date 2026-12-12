@@ -1,5 +1,5 @@
-// Fixed-capacity Arena collections: sortU32, sortByKey, NumList, IndexList, ByteRing.
-import { pos, type Arena, type Slot, type TypedArray, type TypedArrayCtor } from "./arena.ts";
+// Fixed-capacity Arena collections: sortU32, sortByKey, NumList, IndexList, KeyMap, ByteRing.
+import { chk, pos, type Arena, type Slot, type TypedArray, type TypedArrayCtor } from "./arena.ts";
 
 /**
  * Sorts the first `n` items of `a` with a comparator (Shellsort: in place, no allocation, not stable). For large `n`
@@ -159,6 +159,58 @@ export class IndexList extends NumList<Uint32Array> {
   constructor(arena: Arena, cap: number, hyd = false) { super(arena, Uint32Array, cap, hyd); }
   /** Sorts the items by `k[item]`, e.g. a table column (see sortByKey: not stable). */
   sortByKey(k: NumericKeys, asc = true): void { sortByKey(this.items, this.count[0], k, asc); }
+}
+
+/**
+ * Whole-number keys (0 … 2^31 - 2), each with `width` Float64 values of its own, in an Arena: a hash table of a fixed
+ * `capacity` (a power of two), which takes keys until three quarters of it are in use. A key's values are `width`
+ * numbers of `values` from where find() says, and stay there until a key is removed, which may move others.
+ */
+export class KeyMap {
+  declare readonly values: Float64Array;
+  declare readonly width: number;
+  private declare readonly k: Int32Array;
+  private declare readonly c: Slot<Uint32Array>;
+  constructor(arena: Arena, capacity: number, width = 1, hyd = false) {
+    pos(capacity); chk(!(capacity & (capacity - 1)));
+    this.c = arena.slot(Uint32Array, hyd ? undefined : 0);
+    this.k = arena.view(Int32Array, capacity); this.values = arena.view(Float64Array, capacity * (this.width = width));
+  }
+  get length(): number { return this.c[0]; }
+  get capacity(): number { return this.k.length; }
+  clear(): void { this.k.fill(0); this.c[0] = 0; }
+  /**
+   * Where `key`'s values start in `values`, or -1 if it is not here. With `add`, a key that is not here is added,
+   * its values 0, and -1 says there was no room for it.
+   */
+  find(key: number, add = false): number {
+    const k = this.k, w = this.width, m = k.length - 1, kk = (key + 1) | 0;
+    for (let i = (Math.imul(kk, 0x9e3779b1) >>> 8) & m, e: number; ; i = (i + 1) & m) {
+      if (!(e = k[i]!)) return add && kk && this.c[0] < (k.length * 3) >> 2 ? (k[i] = kk, this.c[0]++, this.values.fill(0, i * w, i * w + w), i * w) : -1;
+      if (e === kk) return i * w;
+    }
+  }
+  /** Removes `key`; false if it was not here. */
+  remove(key: number): boolean { const at = this.find(key); return at >= 0 && (this.cut(at / this.width), true); }
+  /** Keeps only the keys `keep` accepts, given where each one's values start: a filter in place, which may ask about a key twice. */
+  retain(keep: (at: number) => boolean): void {
+    for (let k = this.k, w = this.width, i = 0; i < k.length; i++) while (k[i] && !keep(i * w)) this.cut(i);
+  }
+  /** Adds every key here, with its values, to `to`, which has room for them: a larger map, to grow into. */
+  copyTo(to: KeyMap): void {
+    for (let k = this.k, v = this.values, w = this.width, i = k.length; i--; ) if (k[i]) {
+      const at = to.find(k[i]! - 1, true); chk(at >= 0);
+      for (let c = 0; c < w; c++) to.values[at + c] = v[i * w + c]!;
+    }
+  }
+  /** Empties place `i`, and moves up each key after it that was put further on only because a place was taken. */
+  private cut(i: number): void {
+    const k = this.k, v = this.values, w = this.width, m = k.length - 1;
+    for (let j = i, e: number; (e = k[j = (j + 1) & m]!); ) {
+      if (((j - (Math.imul(e, 0x9e3779b1) >>> 8)) & m) >= ((j - i) & m)) { k[i] = e; v.copyWithin(i * w, j * w, j * w + w); i = j; }
+    }
+    k[i] = 0; this.c[0]--;
+  }
 }
 
 /**

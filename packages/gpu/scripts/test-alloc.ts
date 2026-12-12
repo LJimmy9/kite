@@ -57,7 +57,7 @@ const ui = new Ui({
   maxQuads: 1024,
 });
 
-// Minimal structural Bytes buffer (zero @kite/mem import)
+// Minimal structural Bytes buffer (made here, not with @kite/mem: any object of that shape is text)
 const valBuf = { data: new Uint8Array(16), length: 0 };
 const statusPrefix = utf8("value=");
 const statusBuf = { data: new Uint8Array(32), length: 0 };
@@ -128,8 +128,8 @@ const incY = rect[1]! + rect[3]! * 0.5;
 
 // White-box check: both RECT and GLYPH 32B quads emitted, pixel-aligned glyph origins
 const internal = ui[UI_INTERNAL];
-const qf = new Float32Array(internal.quadBuffer, 0, qCount * QUAD_FLOATS);
-const qu = new Uint32Array(internal.quadBuffer, 0, qCount * QUAD_FLOATS);
+const qf = internal.f.subarray(0, qCount * QUAD_FLOATS);
+const qu = new Uint32Array(internal.f.buffer, internal.f.byteOffset, qCount * QUAD_FLOATS);
 let rects = 0, glyphs = 0;
 for (let i = 0; i < qCount; i++) {
   const o = i * QUAD_FLOATS;
@@ -288,7 +288,7 @@ console.log(`PASS @kite/gpu standalone layout, quads (${rects} rects + ${glyphs}
   const column = { data: spanBytes, offset: (_row: number) => 2, length: (_row: number) => 5 };
   const quadsOf = (draw: (u: Ui) => void): number[] => {
     const n = uiPrim.frame(800, 200, 1, draw);
-    return Array.from(new Uint32Array(uiPrim[UI_INTERNAL].quadBuffer, 0, n * QUAD_FLOATS));
+    return Array.from(new Uint32Array(uiPrim[UI_INTERNAL].f.buffer, uiPrim[UI_INTERNAL].f.byteOffset, n * QUAD_FLOATS));
   };
   const expectedHello = quadsOf((u) => u.text(spanBytes, S_SLICE_BTN, 2, 5));
   assert.equal(expectedHello.length, (1 + 5) * QUAD_FLOATS, "background rect + 5 glyphs");
@@ -664,6 +664,56 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   assert.ok(uiHits.hitRect(ID_CELL + 39, r)); assert.equal(uiHits.hitTest(r[0]! + 5, r[1]! + 5), ID_CELL + 39);
   console.log("PASS @kite/gpu hit boxes grow with the nodes; vlist passes the Ui");
 }
+// 6b. All a Ui holds is in one Arena. A frame with no room in it is built again in a larger one, and comes out as
+// in a Ui that had the room from the start: the same quads, one click, springs that moved once.
+{
+  const S_ROW = style({ w: 60, h: 14, bg: 0x223344ff, hoverBg: 0x334455ff }), S_DOT = style({ w: 6, h: 6, bg: 0xffcc00ff, radius: 3 }), word = utf8("row é");
+  const make = (small: boolean): Ui => new Ui({ fonts: [{ family: "sans-serif", size: 10 }], maxNodes: small ? 4 : 4096, maxQuads: small ? 8 : 16384 });
+  const small = make(true), large = make(false), is = small[UI_INTERNAL], il = large[UI_INTERNAL];
+  let rows = 3, draws = 0, clicks = 0, lift = 0;
+  const draw = (u: Ui): void => {
+    draws++;
+    u.col(style({ w: 800, h: 600, clip: true }));
+    for (let i = 0; i < rows; i++) {
+      if (u.row(S_ROW, 100 + i)) clicks++;
+      u.glide(100 + i, 200); u.alpha(u.spring(i, 255, 300, 0, 0)); u.shift(i === 1 ? lift : 0, 0);
+      u.text(word); u.bar(-1, -1, S_DOT); u.drag(100 + i);
+      u.end();
+    }
+    u.end();
+  };
+  assert.ok(is.ar.sealed && is.f.buffer === is.ar.buffer && is.B.buffer === is.ar.buffer && is.un.buffer === is.ar.buffer, "one Arena, sealed");
+  assert.equal(is.un.byteOffset, is.f.byteOffset + is.f.byteLength, "the uniforms lie right after the quads");
+  const first = is.ar, at: number[] = [];
+  let now = 0, grew = 0;
+  const both = (what: string): void => {
+    now += 16; clicks = 0; const v = is.V, d0 = draws, ns = small.frame(800, 600, 1, draw, now), ds = draws - d0, c = clicks; clicks = 0;
+    const nl = large.frame(800, 600, 1, draw, now); grew += +(is.V !== v); at.push(ds);
+    assert.deepEqual([ns, small.hitCount, small.hoveredId, c, small.animating], [nl, large.hitCount, large.hoveredId, clicks, large.animating], what);
+    assert.deepEqual(Array.from(is.f.subarray(0, ns * QUAD_FLOATS)), Array.from(il.f.subarray(0, nl * QUAD_FLOATS)), what + ": the same quads");
+  };
+  const press = (x: number, y: number, down: boolean): void => { small.pointer(x, y, down); large.pointer(x, y, down); };
+  both("3 rows in room for 4 nodes and 8 quads");
+  assert.ok(is.ar !== first && is.ar.byteLength > first.byteLength && grew === 1 && at[0]! > 1, "a larger Arena, and draw ran again in it");
+  for (let i = 0; i < 6; i++) both("springs on their way");
+  // Row 2 is pressed, and released in the frame that has 150 rows: more nodes, modifiers, motion keys and quads than there is room for.
+  press(30, 35, true); both("pressed"); press(30, 35, false); rows = 150;
+  const before = is.ar; both("150 rows, and a click");
+  assert.ok(is.ar !== before && at.at(-1)! > 1); assert.equal(clicks, 1, "clicked once, though draw ran more than once");
+  for (let i = 0; i < 8; i++) { lift = i * 3; both("on, with what was moving still moving"); }
+  assert.deepEqual(at.slice(-8), [1, 1, 1, 1, 1, 1, 1, 1], "with room for it, draw runs once a frame");
+  const settled = is.ar; rows = 40; for (let i = 0; i < 40; i++) both("fewer rows"); rows = 150; both("and all of them again");
+  assert.equal(is.ar, settled, "no Arena after the one that had room");
+  // More nodes held (drag(), toggle()) than nodes drawn: room for those is carved too. A draw that throws while it
+  // has no room leaves nothing behind: the next frame fits, and is drawn once.
+  const few = make(true), held = few[UI_INTERNAL] as unknown as { dn: number; ar: { byteLength: number } };
+  let calls = 0, fail = false;
+  const drawHeld = (u: Ui): void => { calls++; u.bar(-1, -1, S_DOT, 7); for (let k = 0; k < 21; k++) u.drag(7 + k); if (fail) { for (let k = 0; k < 99; k++) u.bar(-1, -1, S_DOT); throw Error("draw failed"); } };
+  few.frame(800, 600, 1, drawHeld); assert.deepEqual([held.dn, calls], [21, 2]);
+  fail = true; assert.throws(() => few.frame(800, 600, 1, drawHeld), /draw failed/); fail = false;
+  const size = held.ar.byteLength; calls = 0; few.frame(800, 600, 1, drawHeld); assert.deepEqual([held.dn, calls, held.ar.byteLength], [21, 1, size]);
+  console.log(`PASS @kite/gpu one Arena holds a Ui: outgrown, the frame is built again in a larger one (${first.byteLength} → ${settled.byteLength} bytes), with the same quads and one click`);
+}
 // 7. A frame whose draw throws still consumes the click; a JS string as text fails inside draw, with a clear message.
 {
   const S_BTN = style({ w: 80, h: 30 }), ID_BTN = 7, r = new Float32Array(4);
@@ -757,7 +807,7 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   rows = 5; u.frame(800, 600, 1, drawScroller); assert.equal(slot[0], 50, "less content clamps the slot");
   // What was scrolled shows where it is for a second: a thumb along the far edge, as long as the view is of the
   // whole (100 px of 300, less 2 px at each end), fading at the end; with `scrollbar: 0`, none.
-  const last = (n: number): number[] => { const f = new Float32Array(u[UI_INTERNAL].quadBuffer, 0, n * QUAD_FLOATS), i = new Uint32Array(f.buffer, 0, f.length); return [...f.subarray(-8, -4), i.at(-4)! & 255]; };
+  const last = (n: number): number[] => { const f = u[UI_INTERNAL].f.subarray(0, n * QUAD_FLOATS), i = new Uint32Array(f.buffer, f.byteOffset, f.length); return [...f.subarray(-8, -4), i.at(-4)! & 255]; };
   rows = 10; slot[0] = 0; const bare = u.frame(800, 600, 1, drawScroller, 5000);
   u.wheel(vx + 10, vy + 10, 100); assert.equal(u.frame(800, 600, 1, drawScroller, 6000), bare + 1, "one quad more"); assert.deepEqual(last(bare + 1), [vx + 95, vy + 34, 3, 32, 0x99]);
   assert.equal(u.animating, false, "nothing moves until it fades"); assert.equal(u.frame(800, 600, 1, drawScroller, 6850), bare + 1); assert.deepEqual(last(bare + 1), [vx + 95, vy + 34, 3, 32, 0x4c]);
@@ -856,7 +906,7 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
 {
   const r = new Float32Array(4), u = new Ui({ fonts: [{ family: "sans-serif", size: 10 }], maxQuads: 256 });
   const box = (id: number): number[] => (assert.ok(u.hitRect(id, r), `id ${id} drawn`), [r[0]!, r[1]!, r[2]!, r[3]!]);
-  const quads = (): { f: Float32Array; i: Uint32Array } => ({ f: new Float32Array(u[UI_INTERNAL].quadBuffer, 0, u.quadCount * QUAD_FLOATS), i: new Uint32Array(u[UI_INTERNAL].quadBuffer, 0, u.quadCount * QUAD_FLOATS) });
+  const quads = (): { f: Float32Array; i: Uint32Array } => ({ f: u[UI_INTERNAL].f.subarray(0, u.quadCount * QUAD_FLOATS), i: new Uint32Array(u[UI_INTERNAL].f.buffer, u[UI_INTERNAL].f.byteOffset, u.quadCount * QUAD_FLOATS) });
   const S = styles({
     box: { w: 40, h: 20, bg: 0x336699ff }, plain: { w: 40, h: 20 }, list: { w: 100, gap: 4 }, item: { w: 100, h: 20, bg: 0x222222ff },
     card: { w: 60, h: 30, bg: 0x111111ff, radius: 6, shadow: 12, shadowColor: 0x00000080, shadowY: 4, clip: true },
@@ -1170,7 +1220,7 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   // A press on text, dragged: from the caret nearest the press to the one nearest the pointer.
   u.pointer(47, 15, true); assert.equal(u.hasSelection, false, "a press selects nothing yet");
   assert.equal(u.pointer(75, 15, true), true, "dragging it redraws"); assert.equal(u.selectedText(), "brave");
-  const n = frame(), q = new Float32Array(inner.quadBuffer, 0, n * QUAD_FLOATS), qi = new Uint32Array(inner.quadBuffer, 0, n * QUAD_FLOATS);
+  const n = frame(), q = inner.f.subarray(0, n * QUAD_FLOATS), qi = new Uint32Array(inner.f.buffer, inner.f.byteOffset, n * QUAD_FLOATS);
   assert.deepEqual([q[0], q[1], q[2], q[3], qi[4]], [46, 10, 30, 13, 0x3b82f670], "the selection is one box behind the glyphs");
   assert.equal(n, plain + 1, "and nothing else");
   u.pointer(75, 15, false); frame(); assert.equal(u.selectedText(), "brave", "letting go keeps it");
@@ -1220,7 +1270,7 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   u.pointer(47, 24, true); u.pointer(77, 24, true); u.pointer(77, 24, false); frame(); assert.equal(u.selectedText(), "brave", "from the nearer of the two");
   u.pointer(20, 70, false); frame(); assert.deepEqual([u.hoveredId, u.cursor], [5, "pointer"]); click(47, 15); u.pointer(47, 15, true); u.pointer(111, 15, true); u.pointer(-1, -1, false); frame(); assert.equal(u.selectedText(), before);
   // Under a finger (th) the selection has a handle at each end: a stem and a knob, above "b" and below "d".
-  const B = inner.B, bare = frame(); inner.th = 1; const withHandles = frame(), hq = new Float32Array(inner.quadBuffer, 0, withHandles * QUAD_FLOATS);
+  const B = inner.B, bare = frame(); inner.th = 1; const withHandles = frame(), hq = inner.f.subarray(0, withHandles * QUAD_FLOATS);
   assert.equal(withHandles, bare + 4, "two quads each, drawn last"); assert.deepEqual([...B.subarray(22, 28)], [46, 10, 13, 112, 10, 13]);
   assert.deepEqual([...hq.subarray(-32, -28), ...hq.subarray(-24, -20), ...hq.subarray(-8, -4)], [45, 10, 2, 13, 40, -1, 12, 12, 106, 22, 12, 12]);
   // The knob of the last one, dragged down a line: that end follows, as far from the finger as it was, and the first stays.
@@ -1353,7 +1403,7 @@ console.log("PASS @kite/gpu optional forms steady-state zero-allocation check");
   // The focus ring: one more quad, 2 px around the node, on top of everything.
   const plain = u.frame(800, 600, 1, drawPage);
   u.focusedId = 2; assert.equal(u.focusedId, 2);
-  const n = u.frame(800, 600, 1, drawPage), q = new Float32Array(inner.quadBuffer, 0, n * QUAD_FLOATS), qi = new Uint32Array(inner.quadBuffer, 0, n * QUAD_FLOATS), o = (n - 1) * QUAD_FLOATS;
+  const n = u.frame(800, 600, 1, drawPage), q = inner.f.subarray(0, n * QUAD_FLOATS), qi = new Uint32Array(inner.f.buffer, inner.f.byteOffset, n * QUAD_FLOATS), o = (n - 1) * QUAD_FLOATS;
   assert.equal(n, plain + 1); assert.deepEqual([q[o], q[o + 1], q[o + 2], q[o + 3], qi[o + 4], qi[o + 5], qi[o + 6]], [8, 49, 84, 24, 0, 0x93c5fdff, (6 * 4) | (8 << 16)]);
   u.focusedId = 0; assert.equal(u.frame(800, 600, 1, drawPage), plain);
   // Under a scrim, everything else is covered (64): its own text and button are not. The scrim has an empty label:
